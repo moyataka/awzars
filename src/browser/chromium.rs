@@ -473,13 +473,32 @@ impl AzureLoginBrowser {
     /// Gracefully close the browser process (or CDP session for remote Chrome).
     ///
     /// Must be called before `AzureLoginBrowser` is dropped to suppress
-    /// chromiumoxide's "Browser was not closed manually" WARN. Takes the
+    /// chromiumoxide's "Browser was not closed manually" WARN: for a local
+    /// Chrome it waits up to 3 s for the process to exit. Takes the
     /// `Browser` out of the `Option` so it cannot be used after shutdown.
     pub async fn shutdown(&mut self) {
-        if let Some(mut browser) = self.browser.take() {
+        let Some(mut browser) = self.browser.take() else {
+            return;
+        };
+        if self.is_remote {
             if let Err(e) = browser.close().await {
                 tracing::debug!("Browser close returned error (expected for remote): {}", e);
             }
+            return;
+        }
+        // `close()` only sends the CDP `Browser.close` command. Wait for the
+        // local Chrome process to exit as well, so the `Browser` drop finds it
+        // gone instead of warning and killing it (#175). Kill it if it has not
+        // exited in time.
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            browser.close().await.map_err(|_| ())?;
+            browser.wait().await.map_err(|_| ())?;
+            Ok::<_, ()>(())
+        })
+        .await;
+        if !matches!(closed, Ok(Ok(()))) {
+            tracing::debug!("Chrome did not exit within 3 s of Browser.close; killing it");
+            let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
         }
     }
 
@@ -823,6 +842,52 @@ fn find_chrome_executable() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live regression test for #175: `shutdown` must let a local Chrome exit
+    /// before the `Browser` is dropped, so chromiumoxide does not log
+    /// "Browser was not closed manually". Needs a local Chrome, so it is
+    /// ignored by default: `cargo test shutdown_waits -- --ignored`.
+    #[tokio::test]
+    #[ignore = "launches a local Chrome"]
+    async fn shutdown_waits_for_local_chrome_to_exit() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        if std::env::var_os("CHROME_REMOTE_URL").is_some() {
+            return;
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut browser = AzureLoginBrowser::new(true, false, false, "shutdown-live-test", false)
+            .await
+            .expect("launch a local Chrome");
+        browser.shutdown().await;
+        drop(browser);
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("Browser was not closed manually"),
+            "chromiumoxide still warned:\n{logs}"
+        );
+    }
 
     #[test]
     fn test_validate_ws_url_accepts_wss() {
