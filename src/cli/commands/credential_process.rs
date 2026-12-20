@@ -77,13 +77,15 @@ pub(super) async fn load_credentials(
 }
 
 /// The authenticated path can return only policy-restricted final credentials.
+/// `client` is the name `authenticated` was verified against; it is recorded
+/// in the session name.
 pub(super) async fn issue_mcp_credentials(
     authenticated: &crate::config::AuthenticatedMcpRequest<'_>,
+    client: &crate::auth::mcp::McpClientName,
 ) -> Result<crate::auth::aws::read_only::ReadOnlyCredentials> {
-    issue_mcp_credentials_with(
-        authenticated,
-        crate::auth::aws::read_only::issue_credentials,
-    )
+    issue_mcp_credentials_with(authenticated, |request, source| {
+        crate::auth::aws::read_only::issue_credentials_for_client(request, client, source)
+    })
     .await
 }
 
@@ -205,8 +207,11 @@ async fn refresh_credentials(
     // default to true (unless the CLI flag or profile config explicitly overrides).
     let headless = cli_headless || profile.headless.unwrap_or(true);
     let no_sandbox = cli_no_sandbox || profile.no_sandbox.unwrap_or(false);
-    let allow_insecure =
-        cli_allow_insecure || profile.allow_insecure_remote_chrome.unwrap_or(false);
+    // The persisted setting allows ws:// only to loopback; the flag, any host.
+    let allow_insecure = crate::browser::chromium::InsecureRemoteChrome::resolve(
+        cli_allow_insecure,
+        profile.allow_insecure_remote_chrome.unwrap_or(false),
+    );
     let remember_me = profile.remember_me.unwrap_or(true);
 
     // Pre-flight: when using local Chrome for re-auth, verify a session exists.

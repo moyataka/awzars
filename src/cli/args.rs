@@ -173,6 +173,11 @@ pub enum Command {
         /// Approved service/API identifier from read-catalog; required for aws-read
         #[arg(long)]
         aws_operation: Option<crate::auth::aws::read_only::ApprovedAwsOperation>,
+
+        /// Allow printing the session's secret keys to a terminal (default: refused
+        /// unless stdout is redirected or piped)
+        #[arg(long, conflicts_with = "client")]
+        show_secrets: bool,
     },
 
     /// Inspect the pinned AWS read catalog without credentials or cloud access

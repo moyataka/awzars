@@ -37,6 +37,7 @@ struct ReadOnlyTarget {
 /// A configured target and reviewed capability, authorized together.
 #[derive(Debug)]
 pub struct AuthorizedReadOnlyRequest {
+    target: TargetName,
     scope: ReadOnlyScope,
     policy: ApprovedSessionPolicy,
 }
@@ -90,7 +91,11 @@ impl ReadOnlyAccess {
             &scope,
             &configured.aws_read_resources,
         )?;
-        Ok(AuthorizedReadOnlyRequest { scope, policy })
+        Ok(AuthorizedReadOnlyRequest {
+            target: target.clone(),
+            scope,
+            policy,
+        })
     }
 
     pub fn authorize(
@@ -108,11 +113,20 @@ impl ReadOnlyAccess {
         }
         let scope = ReadOnlyScope::new(configured.role_arn.clone(), configured.region.clone());
         let policy = capability.policy(&scope)?;
-        Ok(AuthorizedReadOnlyRequest { scope, policy })
+        Ok(AuthorizedReadOnlyRequest {
+            target: target.clone(),
+            scope,
+            policy,
+        })
     }
 }
 
 impl AuthorizedReadOnlyRequest {
+    /// The configured target alias this request was authorized for.
+    pub fn target(&self) -> &TargetName {
+        &self.target
+    }
+
     pub fn scope(&self) -> &ReadOnlyScope {
         &self.scope
     }

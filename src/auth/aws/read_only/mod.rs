@@ -6,7 +6,7 @@ mod policy;
 mod types;
 
 pub use catalog::ApprovedAwsOperation;
-pub use issuance::{issue_credentials, ReadOnlyCredentials};
+pub use issuance::{issue_credentials, issue_credentials_for_client, ReadOnlyCredentials};
 pub use policy::{ApprovedSessionPolicy, ReadOnlyCapability, ReviewedReadPermission};
 pub use types::{AwsOperationName, ReadOnlyScope, RegionName, ResourceArn, RoleArn, TargetName};
 

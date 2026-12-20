@@ -1,4 +1,7 @@
-use crate::auth::{lock, mcp::McpSecret};
+use crate::auth::{
+    lock,
+    mcp::{McpClientName, McpSecret},
+};
 use crate::cli::args::{Args, Command};
 use crate::config::{Config, McpClientGrant, Profile};
 use crate::error::{AwzarsError, Result};
@@ -88,15 +91,28 @@ pub fn execute(args: &Args) -> Result<()> {
                     "Profile lock changed during revocation; retry".into(),
                 ));
             }
-            if let Some(access) = current.read_only.as_mut() {
-                access.remove_client(client);
-            }
+            revoke_client(current, client)?;
             latest.save()?;
             if !args.quiet {
                 println!("Revoked MCP client '{client}'. Previously issued AWS sessions remain valid until expiry; remove the MCP's stored enrollment secret.");
             }
         }
         _ => return Err(AwzarsError::Config("Invalid command".into())),
+    }
+    Ok(())
+}
+
+/// Remove `client`'s grant, failing when no grant was enrolled under that name
+/// so a mistyped name is reported instead of looking like a revocation.
+fn revoke_client(profile: &mut Profile, client: &McpClientName) -> Result<()> {
+    let removed = profile
+        .read_only
+        .as_mut()
+        .is_some_and(|access| access.remove_client(client));
+    if !removed {
+        return Err(AwzarsError::Config(format!(
+            "MCP client '{client}' is not enrolled for this profile; nothing was changed"
+        )));
     }
     Ok(())
 }
@@ -128,7 +144,9 @@ fn authorize_management(profile_name: &str, profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-fn management_update_guard() -> Result<std::fs::File> {
+/// Serializes read-modify-write updates of config.toml between MCP management
+/// commands and `configure`. Fails at once rather than waiting.
+pub(crate) fn management_update_guard() -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -138,7 +156,7 @@ fn management_update_guard() -> Result<std::fs::File> {
     }
     let guard = options.open(crate::config::config_dir()?.join("mcp-management.lock"))?;
     guard.try_lock().map_err(|_| {
-        AwzarsError::Config("Another MCP management update is in progress; retry".into())
+        AwzarsError::Config("Another awzars config update is in progress; retry".into())
     })?;
     Ok(guard)
 }
@@ -150,8 +168,17 @@ enum SecretDestination<'a> {
 
 impl<'a> SecretDestination<'a> {
     fn from_options(path: Option<&'a Path>, stdout: bool) -> Result<Self> {
+        use std::os::fd::AsFd;
         match (path, stdout) {
-            (None, true) if !std::io::stdout().is_terminal() => Ok(Self::CapturedStdout),
+            (None, true) if is_pipe_or_socket(std::io::stdout().as_fd()) => {
+                Ok(Self::CapturedStdout)
+            }
+            (None, true) => Err(AwzarsError::Config(
+                "--secret-stdout requires stdout to be a pipe or socket read by the MCP setup; \
+                 terminals and redirected files are refused (a redirected file is created with \
+                 the shell umask). Use --secret-file with a new absolute path for a 0600 file."
+                    .into(),
+            )),
             (Some(path), false) => {
                 validate_secret_path(path)?;
                 Ok(Self::File(path))
@@ -161,6 +188,21 @@ impl<'a> SecretDestination<'a> {
             )),
         }
     }
+}
+
+/// Whether `output` is a pipe or socket, the only stdout kinds that hand the
+/// secret straight to a reading process. Terminals, regular files and every
+/// other file type are refused.
+fn is_pipe_or_socket(output: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    output
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|metadata| {
+            let kind = metadata.file_type();
+            kind.is_fifo() || kind.is_socket()
+        })
 }
 
 fn write_registration_secret(secret: &McpSecret, mut output: impl Write) -> Result<()> {
@@ -235,5 +277,71 @@ mod tests {
         assert!(write_new_secret(&path, &McpSecret::generate().unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(validate_secret_path(Path::new("relative.secret")).is_err());
+    }
+
+    #[test]
+    fn secret_stdout_accepts_only_pipes_and_sockets() {
+        use std::os::fd::AsFd;
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(is_pipe_or_socket(writer.as_fd()));
+        assert!(is_pipe_or_socket(reader.as_fd()));
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(is_pipe_or_socket(socket.as_fd()));
+
+        let file = tempfile::tempfile().unwrap();
+        assert!(!is_pipe_or_socket(file.as_fd()));
+        let directory = tempfile::tempdir().unwrap();
+        let directory = std::fs::File::open(directory.path()).unwrap();
+        assert!(!is_pipe_or_socket(directory.as_fd()));
+        // A terminal is a character device, as /dev/null is.
+        let device = std::fs::File::open("/dev/null").unwrap();
+        assert!(!is_pipe_or_socket(device.as_fd()));
+    }
+
+    #[test]
+    fn revoking_an_unknown_client_is_an_error_and_leaves_grants_unchanged() {
+        let mut profile = Profile::new(crate::config::AzureConfig::new(
+            "tenant",
+            "https://signin.aws.amazon.com/saml",
+        ));
+        let enrolled: McpClientName = "incident-agent".parse().unwrap();
+        let unknown: McpClientName = "incident-agnet".parse().unwrap();
+        assert!(revoke_client(&mut profile, &unknown).is_err());
+
+        profile.mcp_readonly_accessible = true;
+        profile.role_arn = Some("arn:aws:iam::111111111111:role/Source".into());
+        profile.read_only = Some(
+            toml::from_str(
+                r#"
+            [targets.workload]
+            role_arn = "arn:aws:iam::123456789012:role/Workload"
+            region = "ap-southeast-1"
+            capabilities = ["s3-list-buckets"]
+        "#,
+            )
+            .unwrap(),
+        );
+        let (grant, _secret) = McpClientGrant::enroll(
+            "work",
+            &profile,
+            "workload".parse().unwrap(),
+            [crate::auth::aws::read_only::ReadOnlyCapability::S3ListBuckets].into(),
+        )
+        .unwrap();
+        profile
+            .read_only
+            .as_mut()
+            .unwrap()
+            .insert_client(enrolled.clone(), grant)
+            .unwrap();
+        let before = profile.read_only.clone();
+
+        let error = revoke_client(&mut profile, &unknown).unwrap_err();
+        assert!(error.to_string().contains("not enrolled"), "{error}");
+        assert_eq!(profile.read_only, before);
+
+        revoke_client(&mut profile, &enrolled).unwrap();
+        assert_ne!(profile.read_only, before);
+        assert!(revoke_client(&mut profile, &enrolled).is_err());
     }
 }

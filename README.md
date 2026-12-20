@@ -993,7 +993,8 @@ and prints a warning.
 > support, so a `wss://` URL passes the check above but the connection fails.
 > Remote Chrome works only over `ws://` with `--allow-insecure-remote-chrome`
 > (for `credential-process`, the flag or the profile's
-> `allow_insecure_remote_chrome = true`). The sign-in traffic is then
+> `allow_insecure_remote_chrome = true`, which accepts `ws://` only to
+> `localhost`, `127.0.0.0/8` or `::1`). The sign-in traffic is then
 > unencrypted, so keep the connection on loopback, for example through an
 > SSH tunnel. `list-roles` has no such flag and cannot use a remote Chrome.
 
@@ -1036,7 +1037,8 @@ require an interactive sign-in. Unset `CHROME_REMOTE_URL` to make subsequent
 `awzars credential-process` refreshes use **local** headless Chrome with those
 cookies. While the variable remains set, refreshes continue using remote
 Chrome and require their own `--allow-insecure-remote-chrome` flag or the
-profile's `allow_insecure_remote_chrome = true` setting for `ws://`.
+profile's `allow_insecure_remote_chrome = true` setting for `ws://` (the
+profile setting covers loopback hosts only).
 
 See `CLAUDE.md` for full SSH-port-forward variants (Chrome on macOS, awzars on
 Linux, etc.).
