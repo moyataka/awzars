@@ -6,6 +6,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-20
+
+Patch release for the 1.0.x line. It carries the bug fixes from the development branch that apply to 1.0.5, plus dependency updates for RustSec advisories.
+
+### Upgrade notes
+- A `config.toml` that can't be parsed now exits with code 2 instead of 1 (#97).
+- `configure --non-interactive` needs `--azure-tenant` and `--azure-app` (or their `AWZARS_*` environment variables) to create a new profile (#121). For an existing profile, flags that are not passed keep the stored values instead of clearing them; a missing `--role-arn` still clears the role (#54).
+- `clear-cache` and `delete-profile` exit with code 5 when a keychain item could not be removed (#94).
+- Role ARNs outside the `aws` partition (`aws-cn`, `aws-us-gov`) are rejected (#112).
+- App ID URIs containing whitespace or control characters are rejected (#104).
+
+### Changed
+- The declared licence is now `MIT`, matching the `LICENSE` file. Earlier metadata also listed Apache-2.0, but no Apache-2.0 text was included (#61).
+- Security reports now go through GitHub private vulnerability reporting, described in the new `SECURITY.md`. The issue forms and `CONTRIBUTING.md` link to it (#86).
+- The licence allow list in `deny.toml` no longer has `OpenSSL` and `Unicode-DFS-2016`. No dependency uses them, and `cargo deny check` warned about both.
+- Bug reports now ask for the affected area and whether the bug is a regression, feature requests ask for acceptance criteria, and new forms cover documentation problems and questions. Every form adds the `needs-triage` label (#90).
+- CI and release builds run on fixed runner images (`ubuntu-26.04`, `macos-26`) instead of `ubuntu-latest` and `macos-latest`, so a new runner image no longer changes a build without a commit (#105).
+- The repository has a `.pre-commit-config.yaml` (whitespace, merge conflict markers, YAML and TOML syntax, private keys, large files, gitleaks, `cargo fmt`), and CI runs it on the files each pull request changes (#106).
+
+### Fixed
+- Login no longer logs `Browser was not closed manually` after a local Chrome sign-in: shutdown now waits up to 3 s for Chrome to exit and kills it if it has not (#175).
+- A SAML assertion whose `NotBefore` or `NotOnOrAfter` time can't be read is now rejected, instead of being accepted as if that time limit were not set (#102).
+- Clippy `needless_bool` lint in the TUI profile form, which failed CI with newer toolchains.
+- Interactive `list-roles` retries an expired headless session once in a visible browser and saves the renewed session when remembering is enabled (#96).
+- A `config.toml` that can't be parsed now makes every command exit with code 2 (config error), as the README documents, instead of 1 (#97).
+- Unit tests always use an in-memory keychain, so `cargo test` never creates, reads or deletes entries in the developer's OS keychain, whatever the test order (#68).
+- `configure`, `login --azure-app` and the TUI accept `urn:` app ID URIs such as `urn:amazon:webservices`, and `&` and `'` in the URI. Whitespace and control characters are now rejected (#104).
+- `awzars tui` exits with the load error when `config.toml` exists but can't be loaded, instead of opening with no profiles and replacing the file on the first save (#91).
+- When the TUI can't reload `config.toml` after setting a password or deleting a profile, it shows the error instead of carrying on with its old copy. A later profile save no longer writes that copy back, which could drop the new password lock or bring back the deleted profile (#108).
+- A profile save in `awzars tui` reads `config.toml` again just before writing and changes only that profile, so changes made outside the TUI while it is open (another profile, a password lock, a hand edit) are kept. If the file doesn't load, the save is refused with the load error and nothing is written (#142).
+- `list-roles` uses the profile's `no_sandbox` setting instead of always running Chrome with its sandbox. When its headless sign-in with a saved session times out, the error now says the session may have expired and to run `awzars login --profile <name>` (#96).
+- `login`, `list-roles` and `credential-process` check the profile's `app_id_uri` from `config.toml` before signing in, and report an invalid value as a configuration error that names the profile and field (#115).
+- `login` uses the profile's `no_sandbox` setting as `credential-process` does, so `--no-sandbox` is no longer needed on every login for such a profile (#140).
+- `configure` keeps a profile's tenant ID, app ID URI, session duration and "stay logged in" setting when the matching flag isn't passed, so `--non-interactive` no longer blanks them or clears stored credentials, and pressing Enter at the session duration prompt keeps the current value. A missing `--role-arn` still clears the role (#54, #92).
+- Reading a saved browser session no longer creates a cookie key in the OS keychain when none exists; the session is reported as unreadable instead, as before (#50).
+- A TUI save reads the AWS config file again right before replacing it. If another program changed it after the save read it, the TUI's change is applied again to the new contents (up to three tries) instead of overwriting the outside edit. If the file keeps changing, nothing is written (#53).
+- A sign-in with a visible browser now warns when the saved browser session can't be used, for example because a plaintext `cookies.json` from an older version is still on disk, and shows how to remove it. Before, this was logged only with `-vv` (#58).
+- When no region is configured, sign-in waits at most 500 ms for the EC2 instance metadata service before falling back to `us-east-1`, instead of about a second (#113).
+- The "AI context detected" and "password-locked" errors, and the AI consent prompts, now name the session the unlock applies to. Inside Claude Code they explain how to unlock for that session, including a password-locked profile, instead of pointing to the terminal session (#111).
+- `login` asks "Stay logged in?" only when someone can answer: not with `--credential-process`, and not when stdin or stderr isn't a terminal. In those cases a profile without `remember_me` signs in without remembering the session and no answer is saved; `--remember-me` and a stored value still apply (#52).
+- A crash while awzars is encrypting or decrypting the saved browser session no longer leaves the process hanging. The crash handler skips wiping the in-memory cookie keys when they are in use, instead of waiting for them (#100).
+- `configure --non-interactive` no longer creates a profile with an empty tenant ID and app ID URI. Creating a profile now needs `--azure-tenant` and `--azure-app` (or their `AWZARS_*` environment variables); without them it exits with code 2, names the missing flags and writes nothing. Updating an existing profile still keeps stored values for flags that are not passed (#121).
+- When saving the browser session's cookies fails, for example because the keychain refuses to store a rotated cookie key, awzars keeps the saved keys in memory instead of dropping them, so the next cookie read or write in the same run does not read them from the keychain again. A new key that could not be saved is not used (#95).
+- Role ARNs in the `aws-cn` and `aws-us-gov` partitions are now rejected with a message that only the `aws` partition is supported, instead of being accepted and then failing at sign-in, which always uses the commercial AWS endpoint. This applies to `configure`, `--role-arn`, the TUI and a `role_arn` in `config.toml` used by `login` or `credential-process`. Such roles in the SAML assertion are not offered, and an assertion with only such roles is rejected (#112).
+- `clear-cache` and `delete-profile` report keychain items they could not remove (for example when the keychain is locked) and exit with code 5, instead of reporting success. A missing item still counts as removed. When that happens, `delete-profile` and the TUI delete keep the profile in `config.toml`, so the delete can be run again. When the profile does not exist, both exit with code 2 before asking anything, and they suggest `--yes` when stdin is not a terminal (#94).
+- Saving the browser session's cookies no longer blocks other cookie reads while it reads the cookie key from the keychain, which on macOS can wait for a prompt. Two saves at the same time now read or create the key once, instead of each reading it and possibly creating different keys (#139).
+
+### Security
+- Dependencies updated for RustSec advisories: `url` 2.5.9 (RUSTSEC-2026-0592), `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and `aws-smithy-json` 0.65.0 (RUSTSEC-2026-0661), with the AWS SDK crates updated to match. The unmaintained `pin-utils` (RUSTSEC-2026-0441) is no longer a dependency, and the yanked `pin-project-lite` 0.2.17 is replaced by 0.2.19.
+- `chrono` is unmaintained (RUSTSEC-2026-0543) with no patched release. It is ignored in `deny.toml` on the 1.0.x line; awzars uses it only for UTC timestamps and RFC 3339 strings.
+
 ### Changed
 - The declared licence is now `MIT`, matching the `LICENSE` file. Earlier metadata also listed Apache-2.0, but no Apache-2.0 text was included (#61).
 - Security reports now go through GitHub private vulnerability reporting, described in the new `SECURITY.md`. The issue forms and `CONTRIBUTING.md` link to it (#86).
@@ -96,6 +147,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - STS `AssumeRoleWithSAML` uses the profile region (#4).
 - Chrome detection on macOS with a broken Homebrew Cask install.
 
-[Unreleased]: https://github.com/moyataka/awzars/compare/v1.0.5...dev
+[Unreleased]: https://github.com/moyataka/awzars/compare/v1.0.6...dev
+[1.0.6]: https://github.com/moyataka/awzars/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/moyataka/awzars/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/moyataka/awzars/compare/v1.0.2...v1.0.4
