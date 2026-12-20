@@ -330,3 +330,42 @@ fn profile_switch_blocks_grants_without_revoking_them_and_delivery_rechecks_auth
     changed.lock_verifier = None;
     assert!(request.revalidate(&changed).is_err());
 }
+
+#[test]
+fn bindings_need_the_keychain_key_and_cannot_be_recomputed_from_the_config() {
+    crate::storage::keyring::test_keychain::install();
+    let profile = profile();
+    let target: TargetName = "workload".parse().unwrap();
+    let (grant, _secret) = McpClientGrant::enroll(
+        "work",
+        &profile,
+        target.clone(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    assert!(grant.matches_profile("work", &profile).unwrap());
+
+    // The unkeyed digest of the same document is not a valid binding.
+    use sha2::Digest;
+    let unkeyed: String =
+        sha2::Sha256::digest(EnrollmentBinding::document("work", &profile, &target).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+    let forged = McpClientGrant {
+        binding: EnrollmentBinding::try_from(unkeyed).unwrap(),
+        ..grant.clone()
+    };
+    assert!(!forged.matches_profile("work", &profile).unwrap());
+
+    // Without the keychain item nothing verifies, and nothing is created.
+    crate::storage::keyring::test_keychain::install();
+    assert!(grant.matches_profile("work", &profile).is_err());
+    assert!(binding_key("work", false).is_err());
+}
+
+#[test]
+fn a_binding_key_serves_only_the_config_file_it_was_created_for() {
+    assert!(check_key_owner("/home/a/config.toml", "/home/a/config.toml").is_ok());
+    assert!(check_key_owner("/home/a/config.toml", "/tmp/forged/config.toml").is_err());
+}

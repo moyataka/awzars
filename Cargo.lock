@@ -629,6 +629,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.4",
+ "hmac 0.13.0",
  "is-ai-agent",
  "jiff",
  "keyring",

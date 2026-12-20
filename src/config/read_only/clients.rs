@@ -1,7 +1,116 @@
 use super::*;
 use crate::auth::mcp::{McpSecret, McpSecretVerifier};
 use crate::config::Profile;
-use sha2::{Digest, Sha256};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+/// Keychain field holding the key that signs a profile's enrollment bindings.
+const BINDING_KEY_FIELD: &str = "mcp_binding_key";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBindingKey {
+    version: u8,
+    key: String,
+    config: String,
+}
+
+/// The config file whose grants the binding key may sign. Unit tests share
+/// one process-wide config override that other tests may set at any time,
+/// so they use a fixed name; [`check_key_owner`] is tested directly.
+fn config_identity() -> Result<String> {
+    #[cfg(test)]
+    {
+        Ok("test-config".into())
+    }
+    #[cfg(not(test))]
+    {
+        let path = crate::config::config_file()?;
+        Ok(std::fs::canonicalize(&path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+
+/// A binding key belongs to the config file it was created for. A config
+/// file elsewhere (`--config-dir`, `AWZARS_CONFIG_DIR`) cannot reuse it.
+fn check_key_owner(stored: &str, current: &str) -> Result<()> {
+    if stored == current {
+        Ok(())
+    } else {
+        Err(AwzarsError::McpAuthentication)
+    }
+}
+
+/// The key that signs `profile_name`'s enrollment bindings, read from the OS
+/// keychain. `create` makes one on first enrollment; authentication never
+/// creates it. Keeping it out of `config.toml` means a grant cannot be
+/// written into the config file without awzars and its keychain item.
+fn binding_key(profile_name: &str, create: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let keyring = crate::storage::keyring::KeyringStorage::new(profile_name)?;
+    let entry = keyring.entry_for_field(BINDING_KEY_FIELD)?;
+    let config = config_identity()?;
+    if let Some(stored) = crate::storage::keyring::read_secret(&entry, "the MCP enrollment key")? {
+        let stored: StoredBindingKey =
+            serde_json::from_str(&stored).map_err(|_| AwzarsError::McpAuthentication)?;
+        let encoded = Zeroizing::new(stored.key);
+        if stored.version != 1 {
+            return Err(AwzarsError::McpAuthentication);
+        }
+        if check_key_owner(&stored.config, &config).is_err() {
+            return Err(if create {
+                AwzarsError::Config(
+                    "This profile's MCP enrollment key belongs to another config file; \
+                     enroll clients from that config, or run `awzars delete-profile` to reset it"
+                        .into(),
+                )
+            } else {
+                AwzarsError::McpAuthentication
+            });
+        }
+        let key = Zeroizing::new(
+            BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| AwzarsError::McpAuthentication)?,
+        );
+        if key.len() != 32 {
+            return Err(AwzarsError::McpAuthentication);
+        }
+        return Ok(key);
+    }
+    if !create {
+        return Err(AwzarsError::McpAuthentication);
+    }
+    let mut key = Zeroizing::new(vec![0u8; 32]);
+    getrandom::fill(&mut key)
+        .map_err(|error| AwzarsError::Config(format!("Cannot generate a random key: {error}")))?;
+    let stored = Zeroizing::new(serde_json::to_string(&StoredBindingKey {
+        version: 1,
+        key: BASE64.encode(&*key),
+        config,
+    })?);
+    entry.set_password(&stored).map_err(|error| {
+        AwzarsError::Keyring(format!("Cannot save the MCP enrollment key: {error}"))
+    })?;
+    Ok(key)
+}
+
+fn binding_mac(key: &[u8], document: &[u8]) -> Result<Hmac<Sha256>> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .map_err(|_| AwzarsError::McpAuthentication)?;
+    mac.update(document);
+    Ok(mac)
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(value.get(index..index + 2)?, 16).ok())
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,14 +142,15 @@ impl From<EnrollmentBinding> for String {
 }
 
 impl EnrollmentBinding {
-    fn for_profile(profile_name: &str, profile: &Profile, target: &TargetName) -> Result<Self> {
+    /// The state a grant is bound to, signed with the profile's binding key.
+    fn document(profile_name: &str, profile: &Profile, target: &TargetName) -> Result<Vec<u8>> {
         let configured = profile
             .read_only
             .as_ref()
             .and_then(|access| access.targets.get(target))
             .ok_or(AwzarsError::McpAuthentication)?;
-        let document = serde_json::to_vec(&(
-            "awzars-mcp-enrollment-v1",
+        Ok(serde_json::to_vec(&(
+            "awzars-mcp-enrollment-v2",
             profile_name,
             &profile.azure.tenant_id,
             &profile.azure.app_id_uri,
@@ -48,13 +158,30 @@ impl EnrollmentBinding {
             &profile.lock_verifier,
             target,
             configured,
-        ))?;
+        ))?)
+    }
+
+    fn sign(profile_name: &str, profile: &Profile, target: &TargetName) -> Result<Self> {
+        let key = binding_key(profile_name, true)?;
+        let document = Self::document(profile_name, profile, target)?;
         Ok(Self(
-            Sha256::digest(document)
+            binding_mac(&key, &document)?
+                .finalize()
+                .into_bytes()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
         ))
+    }
+
+    /// Constant-time check of the binding against the current profile state.
+    fn verify(&self, profile_name: &str, profile: &Profile, target: &TargetName) -> Result<bool> {
+        let key = binding_key(profile_name, false)?;
+        let document = Self::document(profile_name, profile, target)?;
+        let Some(tag) = decode_hex(&self.0) else {
+            return Ok(false);
+        };
+        Ok(binding_mac(&key, &document)?.verify_slice(&tag).is_ok())
     }
 }
 
@@ -82,7 +209,7 @@ impl McpClientGrant {
         let secret = McpSecret::generate()?;
         Ok((
             Self {
-                binding: EnrollmentBinding::for_profile(profile_name, profile, &target)?,
+                binding: EnrollmentBinding::sign(profile_name, profile, &target)?,
                 target,
                 capabilities,
                 secret_verifier: secret.verifier()?,
@@ -92,7 +219,7 @@ impl McpClientGrant {
     }
 
     pub(crate) fn matches_profile(&self, profile_name: &str, profile: &Profile) -> Result<bool> {
-        Ok(self.binding == EnrollmentBinding::for_profile(profile_name, profile, &self.target)?)
+        self.binding.verify(profile_name, profile, &self.target)
     }
 }
 

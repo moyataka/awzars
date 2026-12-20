@@ -92,6 +92,7 @@ impl KeyringStorage {
             "session_token",
             "expiration",
             "cookie_key",
+            "mcp_binding_key",
         ];
 
         self.delete_fields(&keys)?;
@@ -531,13 +532,14 @@ mod tests {
         .unwrap();
     }
 
-    const ALL_FIELDS: [&str; 6] = [
+    const ALL_FIELDS: [&str; 7] = [
         "credentials",
         "access_key_id",
         "secret_access_key",
         "session_token",
         "expiration",
         "cookie_key",
+        "mcp_binding_key",
     ];
 
     fn store_fields(storage: &KeyringStorage, fields: &[&str]) {
@@ -571,7 +573,7 @@ mod tests {
         test_keychain::fail_deletes(false);
 
         let message = result.expect_err("a refused delete must fail").to_string();
-        assert!(message.contains("6 keychain items"), "{message}");
+        assert!(message.contains("7 keychain items"), "{message}");
         for field in ALL_FIELDS {
             assert!(
                 message.contains(&format!("delete-refused:{field} (")),

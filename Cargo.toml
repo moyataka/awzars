@@ -125,6 +125,7 @@ is-ai-agent = "=0.10.0"
 # Session unlock tokens: fingerprint of the lock verifier they were minted
 # under. Same major as the copy already pulled in by aws-sigv4.
 sha2 = "0.11"
+hmac = "0.13"
 
 # Per-profile password lock: getsid() / kill(sid, 0) for session-scoped unlock tokens.
 # `term` adds termios bindings used to disable ECHO when reading a password
