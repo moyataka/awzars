@@ -1,4 +1,7 @@
-use crate::auth::{lock, mcp::McpSecret};
+use crate::auth::{
+    lock,
+    mcp::{McpClientName, McpSecret},
+};
 use crate::cli::args::{Args, Command};
 use crate::config::{Config, McpClientGrant, Profile};
 use crate::error::{AwzarsError, Result};
@@ -88,15 +91,28 @@ pub fn execute(args: &Args) -> Result<()> {
                     "Profile lock changed during revocation; retry".into(),
                 ));
             }
-            if let Some(access) = current.read_only.as_mut() {
-                access.remove_client(client);
-            }
+            revoke_client(current, client)?;
             latest.save()?;
             if !args.quiet {
                 println!("Revoked MCP client '{client}'. Previously issued AWS sessions remain valid until expiry; remove the MCP's stored enrollment secret.");
             }
         }
         _ => return Err(AwzarsError::Config("Invalid command".into())),
+    }
+    Ok(())
+}
+
+/// Remove `client`'s grant, failing when no grant was enrolled under that name
+/// so a mistyped name is reported instead of looking like a revocation.
+fn revoke_client(profile: &mut Profile, client: &McpClientName) -> Result<()> {
+    let removed = profile
+        .read_only
+        .as_mut()
+        .is_some_and(|access| access.remove_client(client));
+    if !removed {
+        return Err(AwzarsError::Config(format!(
+            "MCP client '{client}' is not enrolled for this profile; nothing was changed"
+        )));
     }
     Ok(())
 }
@@ -235,5 +251,52 @@ mod tests {
         assert!(write_new_secret(&path, &McpSecret::generate().unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(validate_secret_path(Path::new("relative.secret")).is_err());
+    }
+
+    #[test]
+    fn revoking_an_unknown_client_is_an_error_and_leaves_grants_unchanged() {
+        let mut profile = Profile::new(crate::config::AzureConfig::new(
+            "tenant",
+            "https://signin.aws.amazon.com/saml",
+        ));
+        let enrolled: McpClientName = "incident-agent".parse().unwrap();
+        let unknown: McpClientName = "incident-agnet".parse().unwrap();
+        assert!(revoke_client(&mut profile, &unknown).is_err());
+
+        profile.mcp_readonly_accessible = true;
+        profile.role_arn = Some("arn:aws:iam::111111111111:role/Source".into());
+        profile.read_only = Some(
+            toml::from_str(
+                r#"
+            [targets.workload]
+            role_arn = "arn:aws:iam::123456789012:role/Workload"
+            region = "ap-southeast-1"
+            capabilities = ["s3-list-buckets"]
+        "#,
+            )
+            .unwrap(),
+        );
+        let (grant, _secret) = McpClientGrant::enroll(
+            "work",
+            &profile,
+            "workload".parse().unwrap(),
+            [crate::auth::aws::read_only::ReadOnlyCapability::S3ListBuckets].into(),
+        )
+        .unwrap();
+        profile
+            .read_only
+            .as_mut()
+            .unwrap()
+            .insert_client(enrolled.clone(), grant)
+            .unwrap();
+        let before = profile.read_only.clone();
+
+        let error = revoke_client(&mut profile, &unknown).unwrap_err();
+        assert!(error.to_string().contains("not enrolled"), "{error}");
+        assert_eq!(profile.read_only, before);
+
+        revoke_client(&mut profile, &enrolled).unwrap();
+        assert_ne!(profile.read_only, before);
+        assert!(revoke_client(&mut profile, &enrolled).is_err());
     }
 }
