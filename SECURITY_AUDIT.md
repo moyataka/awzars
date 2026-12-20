@@ -9,7 +9,7 @@
 
 ## Summary
 
-No current critical, high, medium, or low exploitable issues were identified in the reviewed tree. No hard-coded secrets, command injection paths, cleartext persisted AWS credentials, or SQL injection paths were found. The only `unsafe` Rust is the small, `SAFETY`-commented macOS FFI in `src/auth/lock.rs` (`proc_pidinfo`, `sysctlbyname`).
+No current critical, high, medium, or low exploitable issues were identified in the reviewed tree. No hard-coded secrets, command injection paths, cleartext persisted AWS credentials, or SQL injection paths were found. The only `unsafe` Rust is small, `SAFETY`-commented libc FFI: `proc_pidinfo` and `sysctlbyname` (macOS) in `src/auth/lock.rs`, and `setrlimit(RLIMIT_CORE)` plus Linux-only `prctl(PR_SET_DUMPABLE)` in `src/auth/mcp.rs` (whose tests also call `getrlimit` and `prctl`).
 
 Current residual risks are accepted by the project threat model and documented below.
 
@@ -75,7 +75,7 @@ Residual risks, accepted:
 - SAML assertions are size-capped, namespace-scoped, issuer/audience/time/recipient checked, and wrapped in `Zeroizing<String>`.
 - Remote Chrome requires `wss://` by default; `ws://` requires an explicit insecure flag. (The WebSocket client is currently built without TLS support, so `wss://` cannot connect yet and remote Chrome needs `ws://` with that flag.)
 - Session unlock tokens (format v2) are bound to the profile's current lock verifier and to the current boot; older tokens are refused. Setting, changing or removing the password, or deleting the profile, removes the profile's tokens in every session scope.
-- File writes use atomic temp-file replacement with `O_EXCL | O_NOFOLLOW`; AWS config writes reject symlinked targets.
+- File writes go to a uniquely named temp file in the target's directory, created exclusively (`O_CREAT | O_EXCL`, via the `tempfile` crate), synced, then renamed over the target; AWS config writes reject symlinked targets.
 - CLI parsers validate profile names, tenant UUIDs, role ARNs, session duration, and app ID URI shape.
 - Panic handling wipes cached cookie keys and restores terminal state even with `panic = "abort"`.
 - Lock-gate password prompts read from `/dev/tty`, so they fire under AWS CLI's `credential_process` pipeline where stdio is captured. AI agents cannot self-answer: keystroke injection requires `TIOCSTI`, privileged on modern Linux kernels.
