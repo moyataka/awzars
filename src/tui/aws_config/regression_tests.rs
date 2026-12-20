@@ -1,6 +1,6 @@
 use super::{
     load_aws_integration, save_aws_config, save_aws_config_with, AwsProfileEntry, AwsProfileOp,
-    SaveError, SAVE_ATTEMPTS,
+    SaveError, MAX_AWS_CONFIG_BYTES, SAVE_ATTEMPTS,
 };
 use crate::tui::form::{AwsProfileForm, AWS_IDX_REGION};
 use std::path::{Path, PathBuf};
@@ -971,4 +971,56 @@ fn a_file_created_outside_during_the_save_is_kept() {
     assert_eq!(names, ["target", "other", "added"]);
     assert!(result.unwrap().is_empty());
     assert_eq!(checks, 2);
+}
+
+/// `contents` padded with comment lines to exactly `size` bytes.
+fn padded(contents: &str, size: u64) -> String {
+    let mut padded = contents.to_string();
+    while (padded.len() as u64) < size {
+        let room = size as usize - padded.len();
+        let line = room.min(80);
+        padded.push_str(&format!("#{}\n", "x".repeat(line.saturating_sub(2))));
+        if line < 2 {
+            padded.truncate(size as usize);
+        }
+    }
+    assert_eq!(padded.len() as u64, size);
+    padded
+}
+
+#[test]
+fn an_aws_config_at_the_size_cap_still_loads() {
+    let (_directory, path) = config_file(&padded(
+        "[profile a]\nregion = us-east-1\n",
+        MAX_AWS_CONFIG_BYTES,
+    ));
+    let profiles = load_aws_integration(path.to_str()).all_profiles;
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].name, "a");
+}
+
+#[test]
+fn an_oversized_aws_config_is_neither_loaded_nor_rewritten() {
+    let small = "[profile a]\nregion = us-east-1\n";
+    let (_directory, path) = config_file(small);
+    let profile = load_aws_integration(path.to_str()).all_profiles.remove(0);
+
+    let oversized = padded(small, MAX_AWS_CONFIG_BYTES + 1);
+    std::fs::write(&path, &oversized).unwrap();
+    assert!(load_aws_integration(path.to_str()).all_profiles.is_empty());
+
+    let mut changed = profile.clone();
+    changed.region = Some("eu-west-1".into());
+    let op = AwsProfileOp::Upsert {
+        before: Some(profile),
+        after: changed,
+    };
+    match save_aws_config(&op, path.to_str()) {
+        Err(SaveError::Io(error)) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("exceeds"));
+        }
+        other => panic!("expected an oversize error, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), oversized);
 }
