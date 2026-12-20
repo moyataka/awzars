@@ -595,7 +595,7 @@ impl AzureLoginBrowser {
         }
         let store = CookieStore {
             version: 1,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at: jiff::Timestamp::now().to_string(),
             cookies: filtered,
         };
         let mut json = Zeroizing::new(Vec::new());

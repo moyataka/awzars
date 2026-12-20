@@ -66,7 +66,7 @@ static STORE_CACHE: Mutex<Option<HashMap<String, CachedStore>>> = Mutex::new(Non
 static KEYSTORE_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_unix_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 fn generate_key() -> Result<Zeroizing<[u8; 32]>> {

@@ -160,11 +160,15 @@ fn print_unlocked(profile_name: &str, token: &lock::UnlockToken, quiet: bool) {
     let expiry = if token.ttl_secs == 0 {
         "until session ends (no time expiry)".to_string()
     } else {
-        let at = chrono::DateTime::<chrono::Local>::from(
-            std::time::UNIX_EPOCH
-                + std::time::Duration::from_secs(token.created_at.saturating_add(token.ttl_secs)),
-        );
-        format!("until {}", at.format("%Y-%m-%d %H:%M:%S %Z"))
+        let secs = token.created_at.saturating_add(token.ttl_secs);
+        match i64::try_from(secs).map(jiff::Timestamp::from_second) {
+            Ok(Ok(at)) => format!(
+                "until {}",
+                at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M:%S %Z")
+            ),
+            _ => format!("until unix time {secs}"),
+        }
     };
     if !quiet {
         println!(

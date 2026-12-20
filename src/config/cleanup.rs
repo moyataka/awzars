@@ -215,14 +215,15 @@ mod tests {
     fn invalidate_clears_in_memory_cache() {
         use crate::credential_process::protocol::CredentialProcessOutput;
         use crate::storage::cache::CacheHandle;
-        use chrono::{Duration, Utc};
 
         let profile = "test-invalidate-cache";
         let creds = CredentialProcessOutput::new("AKIA", "secret")
             .with_session_token("token")
             .with_expiration(
-                (Utc::now() + Duration::hours(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1))
+                    .round(jiff::Unit::Second)
+                    .unwrap()
+                    .to_string(),
             );
         let handle = CacheHandle::new(profile).expect("cache handle");
         handle.store(&creds, "identity").expect("cache store");

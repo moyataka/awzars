@@ -1201,7 +1201,9 @@ mod tests {
             access_key_id: access_key_id.to_string(),
             secret_access_key: "test-secret".to_string(),
             session_token: Some("test-token".to_string()),
-            expiration: Some((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339()),
+            expiration: Some(
+                (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string(),
+            ),
         }
     }
 
@@ -1458,8 +1460,9 @@ mod tests {
                 format!("<saml:AttributeValue>{role},{principal}</saml:AttributeValue>")
             })
             .collect();
-        let not_before = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let not_on_or_after = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let not_before = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let not_on_or_after =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
   <saml:Assertion>

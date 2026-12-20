@@ -22,7 +22,6 @@
 use crate::auth::aws::arn::{IamArn, IamResource};
 use crate::error::{AwzarsError, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use chrono::{DateTime, Utc};
 use roxmltree::Node;
 use std::collections::HashMap;
 use zeroize::Zeroizing;
@@ -65,13 +64,13 @@ pub struct SamlAssertion {
     roles: HashMap<String, String>,
 
     /// Assertion expiration (NotOnOrAfter)
-    expiration: Option<DateTime<Utc>>,
+    expiration: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Default)]
 struct SamlConditions {
-    not_before: Option<DateTime<Utc>>,
-    not_on_or_after: Option<DateTime<Utc>>,
+    not_before: Option<jiff::Timestamp>,
+    not_on_or_after: Option<jiff::Timestamp>,
     audiences: Vec<String>,
 }
 
@@ -158,8 +157,8 @@ impl SamlAssertion {
                 ));
             }
         }
-        let now = Utc::now();
-        let skew = chrono::Duration::seconds(CLOCK_SKEW_SECONDS);
+        let now = jiff::Timestamp::now();
+        let skew = jiff::SignedDuration::from_secs(CLOCK_SKEW_SECONDS);
         if let Some(nb) = conditions.not_before {
             if now + skew < nb {
                 return Err(AwzarsError::Saml(
@@ -207,7 +206,7 @@ impl SamlAssertion {
     }
 
     /// Get expiration time
-    pub fn expiration(&self) -> Option<DateTime<Utc>> {
+    pub fn expiration(&self) -> Option<jiff::Timestamp> {
         self.expiration
     }
 
@@ -344,22 +343,14 @@ fn extract_conditions(assertion: Node) -> Result<SamlConditions> {
 
         // A present but unparsable timestamp is rejected, not treated as absent.
         if let Some(nb) = node.attribute("NotBefore") {
-            out.not_before = Some(
-                DateTime::parse_from_rfc3339(nb)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .map_err(|_| {
-                        AwzarsError::Saml("SAML NotBefore is not a valid timestamp".to_string())
-                    })?,
-            );
+            out.not_before = Some(nb.parse::<jiff::Timestamp>().map_err(|_| {
+                AwzarsError::Saml("SAML NotBefore is not a valid timestamp".to_string())
+            })?);
         }
         if let Some(na) = node.attribute("NotOnOrAfter") {
-            out.not_on_or_after = Some(
-                DateTime::parse_from_rfc3339(na)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .map_err(|_| {
-                        AwzarsError::Saml("SAML NotOnOrAfter is not a valid timestamp".to_string())
-                    })?,
-            );
+            out.not_on_or_after = Some(na.parse::<jiff::Timestamp>().map_err(|_| {
+                AwzarsError::Saml("SAML NotOnOrAfter is not a valid timestamp".to_string())
+            })?);
         }
 
         for restriction in node.children() {
@@ -434,8 +425,8 @@ mod tests {
     }
 
     fn valid_xml() -> String {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         build_assertion_xml(
             &format!("https://sts.windows.net/{}/", TENANT_ID),
             AUDIENCE,
@@ -620,8 +611,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_wrong_issuer() {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = build_assertion_xml(
             "https://sts.windows.net/00000000-0000-0000-0000-000000000000/",
             AUDIENCE,
@@ -637,8 +628,8 @@ mod tests {
         // The audience is compared as an exact string, with no URL
         // normalisation, so a urn: app ID URI matches; XML entities in the
         // assertion are decoded before the comparison.
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let issuer = format!("https://sts.windows.net/{}/", TENANT_ID);
         for (in_xml, expected) in [
             ("urn:amazon:webservices", "urn:amazon:webservices"),
@@ -658,8 +649,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_wrong_audience() {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = build_assertion_xml(
             &format!("https://sts.windows.net/{}/", TENANT_ID),
             "https://attacker.example/saml",
@@ -672,8 +663,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_expired_assertion() {
-        let nb = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
-        let na = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2)).to_string();
+        let na = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)).to_string();
         let xml = build_assertion_xml(
             &format!("https://sts.windows.net/{}/", TENANT_ID),
             AUDIENCE,
@@ -686,8 +677,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_future_not_before() {
-        let nb = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string();
         let xml = build_assertion_xml(
             &format!("https://sts.windows.net/{}/", TENANT_ID),
             AUDIENCE,
@@ -700,8 +691,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_unparsable_time_window() {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let issuer = format!("https://sts.windows.net/{}/", TENANT_ID);
         for (not_before, not_on_or_after, attribute) in [
             ("not-a-timestamp", na.as_str(), "NotBefore"),
@@ -739,8 +730,8 @@ mod tests {
         // A crafted document with `Conditions`, `Audience`, and
         // `SubjectConfirmationData` elements under an attacker-chosen namespace
         // must be ignored. The real SAML assertion inside should still parse.
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:evil="urn:attacker">
   <evil:Conditions NotBefore="2099-01-01T00:00:00Z" NotOnOrAfter="2099-01-02T00:00:00Z">
@@ -779,8 +770,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_inverted_time_window() {
-        let nb = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = build_assertion_xml(
             &format!("https://sts.windows.net/{}/", TENANT_ID),
             AUDIENCE,
@@ -793,8 +784,8 @@ mod tests {
 
     #[test]
     fn test_parse_accepts_issuer_without_trailing_slash() {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         // Issuer without trailing slash — URL normalization should still match
         let xml = build_assertion_xml(
             &format!("https://sts.windows.net/{}", TENANT_ID),
@@ -812,8 +803,8 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_wrong_recipient() {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
   <saml:Assertion>
@@ -843,8 +834,8 @@ mod tests {
 
     #[test]
     fn test_parse_accepts_correct_recipient() {
-        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
   <saml:Assertion>
