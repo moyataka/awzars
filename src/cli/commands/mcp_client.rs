@@ -144,9 +144,32 @@ fn authorize_management(profile_name: &str, profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-/// Serializes read-modify-write updates of config.toml between MCP management
-/// commands and `configure`. Fails at once rather than waiting.
+/// Serializes read-modify-write updates of config.toml. Fails at once rather
+/// than waiting.
+///
+/// Held by the MCP management commands (`enroll-mcp`, `set-mcp-access`,
+/// `revoke-mcp`), by `configure`, and by the TUI's awzars-profile save, so
+/// none of them can write back a copy of config.toml read before another's
+/// change and undo an enrollment or revocation.
+///
+/// Not held by the other writers: `login` (saving `remember_me` and the
+/// picked `role_arn`), `set-password`, `delete-profile` and the TUI's
+/// profile delete. A grant those could restore from a stale copy stays
+/// unusable when the lock verifier changed (its enrollment binding covers
+/// it) or when the profile was deleted; `login` is the remaining gap.
 pub(crate) fn management_update_guard() -> Result<std::fs::File> {
+    crate::config::ensure_config_dir()?;
+    let guard = open_management_lock(&crate::config::config_dir()?.join("mcp-management.lock"))?;
+    guard.try_lock().map_err(|_| {
+        AwzarsError::Config("Another awzars config update is in progress; retry".into())
+    })?;
+    Ok(guard)
+}
+
+/// Open the lock file without following a symlink at the leaf, refuse
+/// anything but a regular file, and tighten an existing file to 0600
+/// through the open descriptor.
+fn open_management_lock(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -154,11 +177,19 @@ pub(crate) fn management_update_guard() -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
     }
-    let guard = options.open(crate::config::config_dir()?.join("mcp-management.lock"))?;
-    guard.try_lock().map_err(|_| {
-        AwzarsError::Config("Another awzars config update is in progress; retry".into())
-    })?;
-    Ok(guard)
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(AwzarsError::Config(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 enum SecretDestination<'a> {
@@ -224,6 +255,34 @@ fn validate_secret_path(path: &Path) -> Result<()> {
             "--secret-file already exists; choose a new file".into(),
         ));
     }
+    check_secret_directory(path.parent().unwrap_or(Path::new("/")))
+}
+
+/// The directory that receives a secret file must be a real directory, not
+/// a symlink, and not writable by group or others, who could otherwise
+/// replace the file or its directory entry. It is checked, never chmodded:
+/// it is a directory the user chose.
+fn check_secret_directory(directory: &Path) -> Result<()> {
+    let refuse = |reason: &str| {
+        Err(AwzarsError::Config(format!(
+            "--secret-file directory {} {reason}; choose a private directory",
+            directory.display()
+        )))
+    };
+    let metadata = std::fs::symlink_metadata(directory)?;
+    if metadata.file_type().is_symlink() {
+        return refuse("is a symlink");
+    }
+    if !metadata.is_dir() {
+        return refuse("is not a directory");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return refuse("is writable by other users");
+        }
+    }
     Ok(())
 }
 
@@ -277,6 +336,63 @@ mod tests {
         assert!(write_new_secret(&path, &McpSecret::generate().unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(validate_secret_path(Path::new("relative.secret")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_directory_must_be_a_private_real_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let secret = McpSecret::generate().unwrap();
+        for (name, mode) in [("open", 0o777), ("group", 0o770), ("others", 0o703)] {
+            let directory = root.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+            let path = directory.join("client.secret");
+            let error = validate_secret_path(&path).unwrap_err().to_string();
+            assert!(error.contains("writable by other users"), "{error}");
+            assert!(write_new_secret(&path, &secret).is_err());
+            assert!(!path.exists());
+        }
+        let private = root.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&private, &linked).unwrap();
+        let error = validate_secret_path(&linked.join("client.secret"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(write_new_secret(&linked.join("client.secret"), &secret).is_err());
+        assert!(!private.join("client.secret").exists());
+        write_new_secret(&private.join("client.secret"), &secret).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn management_lock_file_is_tightened_and_never_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp-management.lock");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let guard = open_management_lock(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(guard);
+
+        let target = directory.path().join("elsewhere");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = directory.path().join("linked.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_management_lock(&link).is_err());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]

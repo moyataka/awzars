@@ -79,6 +79,21 @@ fn profile_saves_reject_collisions_and_preserve_existing_state() {
         assert!(manager.form.is_some());
     }
 
+    // A save while another config update holds the update lock is refused
+    // and leaves config.toml as it is.
+    let held = crate::cli::commands::mcp_client::management_update_guard().unwrap();
+    let mut form = ProfileForm::from_profile("prod", &protected);
+    form.fields[5].value = "eu-west-1".into();
+    manager.form = Some(form);
+    manager.save_awzars_form();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Error);
+    assert_eq!(
+        std::fs::read(crate::config::config_file().unwrap()).unwrap(),
+        original_config
+    );
+    assert!(manager.form.is_some());
+    drop(held);
+
     let mut form = ProfileForm::from_profile("prod", &protected);
     form.focused = 0;
     assert!(form.focused_field_mut().is_none());
