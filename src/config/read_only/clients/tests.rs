@@ -369,3 +369,45 @@ fn a_binding_key_serves_only_the_config_file_it_was_created_for() {
     assert!(check_key_owner("/home/a/config.toml", "/home/a/config.toml").is_ok());
     assert!(check_key_owner("/home/a/config.toml", "/tmp/forged/config.toml").is_err());
 }
+
+#[test]
+fn an_unusable_grant_verifier_blocks_only_that_client_not_the_config() {
+    let mut profile = profile();
+    let client: McpClientName = "incident-agent".parse().unwrap();
+    let target: TargetName = "workload".parse().unwrap();
+    let (grant, secret) = McpClientGrant::enroll(
+        "work",
+        &profile,
+        target.clone(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    profile
+        .read_only
+        .as_mut()
+        .unwrap()
+        .insert_client(client.clone(), grant)
+        .unwrap();
+    let serialized = toml::to_string(&profile).unwrap();
+    assert!(serialized.contains("m=65536"));
+    let mut config = crate::config::Config::default();
+    config.set_profile("work", profile);
+    let document = toml::to_string(&config)
+        .unwrap()
+        .replace("m=65536", "m=999999999");
+
+    let config: crate::config::Config = toml::from_str(&document).unwrap();
+    let profile = config.get_profile("work").unwrap();
+    let error = profile
+        .authenticate_mcp(
+            "work",
+            &client,
+            &target,
+            ReadOnlyCapability::S3ListBuckets,
+            &secret,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(error, AwzarsError::McpAuthentication), "{error:?}");
+    assert_eq!(toml::to_string(&config).unwrap(), document);
+}
