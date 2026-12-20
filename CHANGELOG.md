@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `awzars completions <shell>` prints a completion script for bash, zsh, fish or PowerShell. The README shows how to install it for each shell (#120).
 
 ### Changed
+- Secret scanning in the pre-commit hooks, and so in CI, uses [Betterleaks](https://github.com/betterleaks/betterleaks) 2.0.3 instead of gitleaks 8.30.1. Betterleaks is the successor to gitleaks, by the same author.
 - `ratatui` is now 0.30 and `crossterm` 0.29. They are updated together so the build has only one `crossterm` version, the one `ratatui` draws with. `ratatui` 0.30 no longer uses `paste`, so `deny.toml` drops its ignore for RUSTSEC-2024-0436 (#81).
 - `getrandom` is now 0.4, the version `tempfile` and `uuid` already use. The cookie key and nonce come from `getrandom::fill`, its new name for the same call (#82).
 

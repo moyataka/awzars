@@ -49,14 +49,14 @@ Each issue and pull request gets one type label and any extra labels that apply.
 
 ## pre-commit hooks
 
-`.pre-commit-config.yaml` checks trailing whitespace and final newlines, merge conflict markers, YAML and TOML syntax, private keys, large files, secrets (with gitleaks) and `cargo fmt`. To run these checks on every commit:
+`.pre-commit-config.yaml` checks trailing whitespace and final newlines, merge conflict markers, YAML and TOML syntax, private keys, large files, secrets (with [Betterleaks](https://github.com/betterleaks/betterleaks)) and `cargo fmt`. To run these checks on every commit:
 
 ```bash
 pip install pre-commit
 pre-commit install
 ```
 
-`pre-commit run --all-files` checks the whole tree. The first run downloads the hooks. The gitleaks hook is built with Go, and pre-commit downloads Go if it isn't installed. CI runs the same hooks on the files a pull request changes.
+`pre-commit run --all-files` checks the whole tree. The first run downloads the hooks. The Betterleaks hook is built with Go, and pre-commit downloads Go if it isn't installed. The hook scans the staged diff, so `--all-files` doesn't rescan old files for secrets. CI runs the same hooks on the files a pull request changes.
 
 The hook versions (`rev:`) are pinned, and Dependabot does not update them. Bump them with `pre-commit autoupdate` in a normal pull request with a CHANGELOG line.
 
