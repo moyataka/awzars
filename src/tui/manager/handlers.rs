@@ -253,6 +253,15 @@ impl ConfigManager {
                     .as_ref()
                     .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
                     .unwrap_or(false);
+                let consent_cleared = prev_profile
+                    .as_ref()
+                    .map(|prev| {
+                        crate::config::cleanup::drop_ai_consent_on_identity_change(
+                            prev,
+                            &mut profile,
+                        )
+                    })
+                    .unwrap_or(false);
 
                 updated_config.set_profile(&name, profile);
                 if let Err(e) = updated_config.save() {
@@ -266,6 +275,12 @@ impl ConfigManager {
                 // current profile rather than returning a session minted for
                 // the previous role / tenant / app id.
                 let mut warnings: Vec<String> = Vec::new();
+                if consent_cleared {
+                    warnings.push(format!(
+                        "{}: persistent AI consent turned off because the tenant, app or role changed",
+                        name
+                    ));
+                }
                 if identity_changed {
                     warnings.extend(
                         crate::config::cleanup::invalidate_cached_credentials(&name)
@@ -282,7 +297,7 @@ impl ConfigManager {
                     Some((
                         StatusLevel::Warning,
                         format!(
-                            "Profile '{}' saved (credential cache cleanup warnings: {})",
+                            "Profile '{}' saved (warnings: {})",
                             name,
                             warnings.join("; ")
                         ),

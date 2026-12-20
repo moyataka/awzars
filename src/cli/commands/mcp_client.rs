@@ -105,7 +105,7 @@ fn authorize_management(profile_name: &str, profile: &Profile) -> Result<()> {
     if !std::io::stdin().is_terminal() || !lock::tty_available() {
         return Err(AwzarsError::LockRequiresTty);
     }
-    if let Some(marker) = lock::is_ai_context(&lock::effective_markers(profile)) {
+    if let Some(marker) = lock::detect_ai_context(profile) {
         return Err(AwzarsError::AiContextBlocked {
             profile: profile_name.into(),
             marker,

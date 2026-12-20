@@ -583,7 +583,17 @@ pub async fn execute(args: &Args) -> Result<()> {
     // not been explicitly approved. `--session-remember` persists the AI
     // consent answer for the rest of the terminal session; default is to
     // ask every invocation.
-    crate::auth::lock::enforce(&args.profile, profile, true, login_args.session_remember)?;
+    // Persistent AI consent covers the stored tenant, app and role only, so
+    // an override on the command line makes the gate ask again.
+    let identity_overridden = login_args.azure_tenant.is_some()
+        || login_args.azure_app.is_some()
+        || login_args.role_arn.is_some();
+    crate::auth::lock::enforce(
+        &args.profile,
+        &crate::auth::lock::gate_profile(profile, identity_overridden),
+        true,
+        login_args.session_remember,
+    )?;
 
     // A cache hit needs neither the refresh lock nor any prompt, so it never
     // waits behind another process's browser sign-in (#23).
