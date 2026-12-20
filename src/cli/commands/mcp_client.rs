@@ -144,7 +144,9 @@ fn authorize_management(profile_name: &str, profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-fn management_update_guard() -> Result<std::fs::File> {
+/// Serializes read-modify-write updates of config.toml between MCP management
+/// commands and `configure`. Fails at once rather than waiting.
+pub(crate) fn management_update_guard() -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -154,7 +156,7 @@ fn management_update_guard() -> Result<std::fs::File> {
     }
     let guard = options.open(crate::config::config_dir()?.join("mcp-management.lock"))?;
     guard.try_lock().map_err(|_| {
-        AwzarsError::Config("Another MCP management update is in progress; retry".into())
+        AwzarsError::Config("Another awzars config update is in progress; retry".into())
     })?;
     Ok(guard)
 }
