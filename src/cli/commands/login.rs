@@ -123,6 +123,8 @@ async fn sign_in(params: &LoginParams) -> Result<SamlSignIn> {
         crate::util::interrupt::until_interrupted(authenticate(&mut browser, params)).await;
     browser.shutdown().await;
     let response = saml_result?;
+    // A signal during shutdown is deferred, not delivered: stop before STS.
+    crate::util::interrupt::check()?;
 
     let assertion = SamlAssertion::parse(&response, &params.tenant_id, &params.app_id_uri)?;
     Ok(SamlSignIn {

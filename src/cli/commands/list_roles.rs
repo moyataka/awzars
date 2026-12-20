@@ -61,6 +61,8 @@ pub async fn execute(args: &Args) -> Result<()> {
             })
             .await;
             browser.shutdown().await;
+            // A signal during shutdown is deferred, not delivered.
+            crate::util::interrupt::check()?;
             result
         })
         .await
