@@ -105,6 +105,11 @@ jobs:
           retention-days: 7
       - name: cargo test
         run: cargo test --all-targets --locked
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo deny check
+        run: cargo deny --locked check
 
   build:
     name: build (${{ matrix.target }})
