@@ -275,7 +275,7 @@ fn save_aws_config_with(
         let contents = current.as_deref().unwrap_or_default();
         let (output, overridden) = document::Document::parse(contents).apply(op)?;
         if current.is_some() && output != contents {
-            backup_aws_config(&path, contents, chrono::Utc::now())?;
+            backup_aws_config(&path, contents, jiff::Timestamp::now())?;
         }
         // Replace the file only if it still holds what the change was
         // applied to. Comparing contents, not the modification time, also
@@ -306,11 +306,7 @@ const BACKUP_COUNT: usize = 10;
 /// Copy `contents` (the file as read before this save) to a new
 /// `<path>.bak.<timestamp>` named after `now`, then delete all but the
 /// newest [`BACKUP_COUNT`] backups of `path`.
-fn backup_aws_config(
-    path: &Path,
-    contents: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> std::io::Result<()> {
+fn backup_aws_config(path: &Path, contents: &str, now: jiff::Timestamp) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -320,7 +316,7 @@ fn backup_aws_config(
                 format!("{} has no usable file name", path.display()),
             )
         })?;
-    let stem = format!("{}.bak.{}", name, now.format("%Y%m%dT%H%M%S%.3fZ"));
+    let stem = format!("{}.bak.{}", name, now.strftime("%Y%m%dT%H%M%S%.3fZ"));
     let mut backup = path.with_file_name(&stem);
     let mut clash = 0;
     while std::fs::symlink_metadata(&backup).is_ok() {

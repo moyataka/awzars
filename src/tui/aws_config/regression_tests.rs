@@ -546,9 +546,7 @@ fn back_to_back_saves_keep_every_backup() {
 #[test]
 fn a_backup_name_clash_gets_the_next_numeric_suffix() {
     let (directory, path) = config_file(BASE);
-    let now = chrono::DateTime::parse_from_rfc3339("2026-10-25T10:15:30.123Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let now: jiff::Timestamp = "2026-10-25T10:15:30.123Z".parse().unwrap();
     let stem = "config.bak.20261025T101530.123Z";
     std::fs::write(directory.path().join(stem), "taken").unwrap();
 
