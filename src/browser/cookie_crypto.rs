@@ -59,10 +59,13 @@ struct CachedStore {
 /// macOS, repeated Keychain dialogs) within a single login flow.
 static STORE_CACHE: Mutex<Option<HashMap<String, CachedStore>>> = Mutex::new(None);
 
-/// Makes `encrypt` calls take turns loading, rotating and saving a keystore,
-/// so two threads never load, create or rotate the same one at once.
-/// `STORE_CACHE` is never held across a keychain read (which can wait on a
-/// macOS prompt), so `decrypt` and `cleanup_keys` don't wait behind one.
+/// Makes keychain loads take turns: `encrypt` holds it while it loads,
+/// rotates and saves a keystore, and `decrypt` while it loads one on a cache
+/// miss (a load can write a migrated legacy keystore). So two threads never
+/// load, create or rotate the same one at once. `STORE_CACHE` is never held
+/// across a keychain read (which can wait on a macOS prompt), so cache hits
+/// and `cleanup_keys` don't wait behind one. Lock order: `KEYSTORE_LOCK`,
+/// then `STORE_CACHE`.
 static KEYSTORE_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_unix_secs() -> i64 {
@@ -443,28 +446,9 @@ fn decrypt_with_loader(
         ));
     }
 
-    let key_bytes = if let Some(k) = cache_lookup_specific(profile, key_id) {
-        k
-    } else {
-        let store = load(profile)?;
-        let key = store
-            .keys
-            .get(&key_id)
-            .ok_or_else(|| {
-                AwzarsError::Storage(format!(
-                    "Cookie file references key version {} which is no longer in the keyring \
-                     (rotated out, deleted, or never existed) — re-authenticate to regenerate",
-                    key_id
-                ))
-            })?
-            .clone();
-        if let Ok(mut guard) = STORE_CACHE.lock() {
-            guard
-                .get_or_insert_with(HashMap::new)
-                .entry(profile.to_string())
-                .or_insert(store);
-        }
-        key
+    let key_bytes = match cache_lookup_specific(profile, key_id) {
+        Some(k) => k,
+        None => load_key_for_decrypt(profile, key_id, load)?,
     };
 
     let cipher = ChaCha20Poly1305::new_from_slice(key_bytes.as_ref())
@@ -482,6 +466,43 @@ fn decrypt_with_loader(
                 e
             ))
         })
+}
+
+/// Cache miss in `decrypt`: read the keystore from the keychain in turn with
+/// `encrypt`, then cache it unless the cached store already holds `key_id`.
+///
+/// A cached store without `key_id` is stale (for example another process
+/// rotated the key) and is replaced, so a later `encrypt` does not rotate
+/// from it and reuse a key id with a different key.
+fn load_key_for_decrypt(
+    profile: &str,
+    key_id: u8,
+    load: impl FnOnce(&str) -> Result<CachedStore>,
+) -> Result<Zeroizing<[u8; 32]>> {
+    // The lock guards no data, so a poisoned one is still usable.
+    let _turn = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // An encrypt or decrypt that held the lock first may have cached it.
+    if let Some(key) = cache_lookup_specific(profile, key_id) {
+        return Ok(key);
+    }
+    let store = load(profile)?;
+    let key = store.keys.get(&key_id).cloned();
+    if let Ok(mut guard) = STORE_CACHE.lock() {
+        let cache = guard.get_or_insert_with(HashMap::new);
+        let cached_has_key = cache
+            .get(profile)
+            .is_some_and(|cached| cached.keys.contains_key(&key_id));
+        if !cached_has_key {
+            cache.insert(profile.to_string(), store);
+        }
+    }
+    key.ok_or_else(|| {
+        AwzarsError::Storage(format!(
+            "Cookie file references key version {} which is no longer in the keyring \
+             (rotated out, deleted, or never existed) — re-authenticate to regenerate",
+            key_id
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1012,6 +1033,53 @@ mod tests {
             loads.load(Ordering::SeqCst),
             1,
             "the second encrypt must use the first one's store"
+        );
+    }
+
+    #[test]
+    fn decrypt_loads_the_keystore_in_turn_with_encrypt_but_without_the_cache_lock() {
+        let profile = "cookie-decrypt-load-in-turn";
+        let data = encrypt_with_key(1, &[1u8; 32], b"{}");
+        let locks = std::cell::Cell::new(None);
+
+        let plaintext = decrypt_with_loader(profile, &data, |_| {
+            // The load may write a migrated keystore, so it must not overlap
+            // an encrypt's load, create or rotation. It may wait on a macOS
+            // prompt, so STORE_CACHE must stay free for cache hits.
+            locks.set(Some((
+                matches!(KEYSTORE_LOCK.try_lock(), Err(TryLockError::WouldBlock)),
+                STORE_CACHE.try_lock().is_ok(),
+            )));
+            Ok(fresh_store(1))
+        })
+        .unwrap();
+
+        assert_eq!(plaintext.as_slice(), b"{}");
+        assert_eq!(
+            locks.get(),
+            Some((true, true)),
+            "(KEYSTORE_LOCK held, STORE_CACHE free) during the keychain read"
+        );
+    }
+
+    #[test]
+    fn decrypt_refreshes_a_cached_keystore_that_lacks_the_key() {
+        let profile = "cookie-decrypt-stale-cache";
+        // This process cached key 1; another process then rotated to key 2
+        // and wrote a cookie file with it.
+        cache_replace(profile, fresh_store(1));
+        let mut rotated = stale_store(1);
+        rotate_if_needed(&mut rotated).unwrap();
+        let newest = rotated.keys[&2].clone();
+        let data = encrypt_with_key(2, &newest, b"{}");
+
+        let plaintext = decrypt_with_loader(profile, &data, |_| Ok(rotated)).unwrap();
+
+        assert_eq!(plaintext.as_slice(), b"{}");
+        assert_eq!(
+            cache_lookup(profile).map(|(id, key)| (id, key == *newest)),
+            Some((2, true)),
+            "the cache must hold the keychain's store, so encrypt does not rotate a stale one"
         );
     }
 
