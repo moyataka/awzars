@@ -10,6 +10,7 @@ pub async fn execute(args: &Args) -> Result<()> {
         capability,
         client,
         aws_operation,
+        show_secrets,
     } = &args.command
     else {
         return Err(AwzarsError::Config("Invalid command".into()));
@@ -54,6 +55,8 @@ pub async fn execute(args: &Args) -> Result<()> {
         }
         (_, None) => access.authorize(target, *capability)?,
     };
+    // Checked before authentication so a refused call opens no browser.
+    refuse_terminal_secrets(std::io::stdout().is_terminal(), *show_secrets)?;
 
     let (source_credentials, refresh_guard) =
         super::credential_process::load_credentials(args, profile, false, false, false, false)
@@ -61,6 +64,20 @@ pub async fn execute(args: &Args) -> Result<()> {
     drop(refresh_guard);
     let credentials = issue_credentials(&request, source_credentials).await?;
     credentials.write_json()
+}
+
+/// Unlike `login`, this output has no masked form: the JSON is the product.
+/// Printing live keys to a terminal leaves them in scrollback and screen
+/// shares, so a terminal needs the explicit `--show-secrets` opt-in.
+fn refuse_terminal_secrets(stdout_is_terminal: bool, show_secrets: bool) -> Result<()> {
+    if stdout_is_terminal && !show_secrets {
+        return Err(AwzarsError::Config(
+            "read-only prints live AWS secret keys; redirect or pipe stdout, or pass \
+             --show-secrets to print them to this terminal"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn deliver_mcp_credentials(
@@ -75,4 +92,39 @@ pub(super) fn deliver_mcp_credentials(
             .map_err(|_| AwzarsError::McpAuthentication)?;
         request.revalidate(current)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn terminal_output_requires_show_secrets() {
+        assert!(matches!(
+            refuse_terminal_secrets(true, false),
+            Err(AwzarsError::Config(message)) if message.contains("--show-secrets")
+        ));
+        assert!(refuse_terminal_secrets(true, true).is_ok());
+        assert!(refuse_terminal_secrets(false, false).is_ok());
+    }
+
+    #[test]
+    fn show_secrets_is_an_operator_option_only() {
+        let base = [
+            "awzars",
+            "read-only",
+            "--target",
+            "workload",
+            "--capability",
+            "s3-list-buckets",
+        ];
+        assert!(Args::try_parse_from(base.into_iter().chain(["--show-secrets"])).is_ok());
+        assert!(Args::try_parse_from(base.into_iter().chain([
+            "--show-secrets",
+            "--client",
+            "incident-agent"
+        ]))
+        .is_err());
+    }
 }
