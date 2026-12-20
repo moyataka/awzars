@@ -14,8 +14,9 @@ repos:
       - id: check-toml
       - id: detect-private-key
       - id: check-added-large-files
-        # The bundled AWS read-only action catalog (~2.4 MB) is intentional.
-        exclude: ^src/auth/aws/read_only/catalog\.json$
+        # The bundled AWS read-only action catalog (~1.5 MB) and its review-only
+        # exclusion list (~1.1 MB) are intentional.
+        exclude: ^src/auth/aws/read_only/catalog(-excluded)?\.json$
 
   - repo: https://github.com/betterleaks/betterleaks
     rev: bc75d2b1c15aa90276023ec7fd4c61ef5853af76 # frozen: v2.0.3

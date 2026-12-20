@@ -22,9 +22,11 @@ pub struct OperationDescription {
 
 /// SHA-256 of `catalog.json`. A change to the catalog must change this line
 /// too, so every edit to the allowlist shows up in review. Regenerate with
-/// `scripts/update_aws_read_catalog.py`, check with its `--check` mode.
+/// `scripts/update_aws_read_catalog.py`, check with its `--check` mode. The
+/// exclusion list (`catalog-excluded.json`) is not compiled in; `--check`
+/// covers it.
 #[cfg(test)]
-const CATALOG_SHA256: &str = "2b846b9e579973f22551bbea585c202642b1b73f938d055b637f918e07f49fca";
+const CATALOG_SHA256: &str = "1921a97480f2cab6ba20e25a9b988853c7f13f9ea5a18c497d40ad2dd2392b06";
 
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     serde_json::from_str(include_str!("catalog.json")).expect("validated built-in AWS read catalog")
@@ -202,6 +204,31 @@ mod tests {
         assert_eq!(
             digest, CATALOG_SHA256,
             "catalog.json changed: review the diff, run the generator's --check, then update CATALOG_SHA256"
+        );
+    }
+
+    #[test]
+    fn only_fields_the_runtime_reads_are_compiled_in() {
+        // The exclusion list stays in catalog-excluded.json for review.
+        let embedded: serde_json::Value =
+            serde_json::from_str(include_str!("catalog.json")).unwrap();
+        let mut fields = embedded
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "operations",
+                "reference_services",
+                "retrieved_at",
+                "services",
+                "source",
+                "version"
+            ]
         );
     }
 
