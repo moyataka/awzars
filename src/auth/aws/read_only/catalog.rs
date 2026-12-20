@@ -20,6 +20,12 @@ pub struct OperationDescription {
     global: bool,
 }
 
+/// SHA-256 of `catalog.json`. A change to the catalog must change this line
+/// too, so every edit to the allowlist shows up in review. Regenerate with
+/// `scripts/update_aws_read_catalog.py`, check with its `--check` mode.
+#[cfg(test)]
+const CATALOG_SHA256: &str = "2b846b9e579973f22551bbea585c202642b1b73f938d055b637f918e07f49fca";
+
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     serde_json::from_str(include_str!("catalog.json")).expect("validated built-in AWS read catalog")
 });
@@ -159,9 +165,12 @@ mod tests {
             "ap-southeast-1".to_owned().try_into().unwrap(),
         );
         for (name, description) in &CATALOG.operations {
-            let policy =
-                ApprovedSessionPolicy::for_operation(&ApprovedAwsOperation(description), &scope)
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let policy = ApprovedSessionPolicy::for_operation(
+                &ApprovedAwsOperation(description),
+                &scope,
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(policy.as_str().len() <= 2048);
         }
     }
@@ -180,6 +189,63 @@ mod tests {
             assert!(command.is_match(&entry.command));
             assert!(!entry.actions.is_empty());
             assert!(entry.actions.iter().all(|value| action.is_match(value)));
+        }
+    }
+
+    #[test]
+    fn the_compiled_catalog_is_the_reviewed_one() {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(include_str!("catalog.json").as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            digest, CATALOG_SHA256,
+            "catalog.json changed: review the diff, run the generator's --check, then update CATALOG_SHA256"
+        );
+    }
+
+    #[test]
+    fn reads_that_return_secrets_or_raw_data_are_not_in_the_catalog() {
+        for operation in [
+            "gamelift/GetComputeAccess",
+            "gamelift/GetInstanceAccess",
+            "codepipeline/GetJobDetails",
+            "ssm/GetParameterHistory",
+            "ssm/GetCommandInvocation",
+            "cognito-idp/DescribeIdentityProvider",
+            "lambda/GetFunction",
+            "lambda/GetFunctionConfiguration",
+            "lambda/ListFunctions",
+            "ecs/DescribeTaskDefinition",
+            "codebuild/BatchGetProjects",
+            "ec2/DescribeInstanceAttribute",
+            "ec2/GetVpnConnectionDeviceSampleConfiguration",
+            "ebs/GetSnapshotBlock",
+            "amplify/GetApp",
+            "snowball/GetJobUnlockCode",
+            "kinesis-video-signaling/GetIceServerConfig",
+            "payment-cryptography/GetParametersForExport",
+            "auditmanager/GetEvidenceFileUploadUrl",
+        ] {
+            assert!(
+                !CATALOG.operations.contains_key(operation),
+                "{operation} must stay excluded"
+            );
+        }
+        let sensitive = regex::Regex::new(
+            r"(?i)credential|password|secretvalue|accesskey|token|apikey|authcode|clientsecret|privatekey|signingcertificate|streamkey|signed.*url|sessionurl|upload.*url|presign|unlockcode|iceserver|computeaccess|instanceaccess|jobdetails|sampleconfiguration|parametersfor(export|import)|parameterhistory",
+        )
+        .unwrap();
+        for (identifier, entry) in &CATALOG.operations {
+            assert!(!sensitive.is_match(&entry.operation), "{identifier}");
+            for action in &entry.actions {
+                assert!(!sensitive.is_match(action), "{identifier}: {action}");
+                assert!(
+                    !["logs:Unmask", "cassandra:Select"].contains(&action.as_str()),
+                    "{identifier}: {action}"
+                );
+            }
         }
     }
 }

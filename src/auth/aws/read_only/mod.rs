@@ -8,7 +8,7 @@ mod types;
 pub use catalog::ApprovedAwsOperation;
 pub use issuance::{issue_credentials, ReadOnlyCredentials};
 pub use policy::{ApprovedSessionPolicy, ReadOnlyCapability, ReviewedReadPermission};
-pub use types::{ReadOnlyScope, RegionName, RoleArn, TargetName};
+pub use types::{AwsOperationName, ReadOnlyScope, RegionName, ResourceArn, RoleArn, TargetName};
 
 pub const SESSION_DURATION_SECONDS: i32 = 900;
 

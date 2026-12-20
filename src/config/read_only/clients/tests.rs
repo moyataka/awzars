@@ -179,8 +179,8 @@ fn enrollment_rejects_empty_unknown_or_disabled_permissions() {
 #[test]
 fn generic_reads_require_the_new_grant_and_an_exact_catalog_operation() {
     let encoded = toml::to_string(&profile()).unwrap().replace(
-        "\"ec2-describe-instances\"",
-        "\"ec2-describe-instances\", \"aws-read\"",
+        "\"ec2-describe-instances\"]",
+        "\"ec2-describe-instances\", \"aws-read\"]\naws_read_operations = [\"dynamodb/Query\"]",
     );
     let mut profile: Profile = toml::from_str(&encoded).unwrap();
     let target: TargetName = "workload".parse().unwrap();

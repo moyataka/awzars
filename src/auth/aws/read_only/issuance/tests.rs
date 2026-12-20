@@ -108,6 +108,7 @@ async fn generic_operation_policy_is_sent_on_the_final_role_exchange() {
         role_arn = "arn:aws:iam::123456789012:role/Workload"
         region = "ap-southeast-1"
         capabilities = ["aws-read"]
+        aws_read_operations = ["dynamodb/Query"]
     "#,
     )
     .unwrap();
