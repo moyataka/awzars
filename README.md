@@ -824,8 +824,11 @@ aws ec2 describe-instances --profile work
 Requires `awzars login --remember-me` once first to establish the persistent browser session.
 
 Local headless refresh requires `remember_me = true` (the default for
-`credential-process`). An explicit `remember_me = false` fails before Chrome
-starts; enable remembering or set `headless = false` to sign in visibly.
+`credential-process`) or a saved cookie store (`cookies.enc`, for example from a
+remote Chrome sign-in). With an explicit `remember_me = false` and no cookie
+store it fails before Chrome starts; enable remembering or set
+`headless = false` to sign in visibly. With a cookie store, the saved cookies
+are injected into a temporary profile and are not saved again afterwards.
 Remote Chrome manages its own session and is exempt from this check.
 
 ### TUI config manager

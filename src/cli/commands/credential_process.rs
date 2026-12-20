@@ -217,9 +217,15 @@ async fn refresh_credentials(
     // Pre-flight: when using local Chrome for re-auth, verify a session exists.
     // Skip this check when CHROME_REMOTE_URL is set (remote Chrome manages its own sessions).
     let using_remote = std::env::var("CHROME_REMOTE_URL").is_ok();
-    validate_headless_session_policy(profile_name, headless, remember_me, using_remote)?;
+    let has_cookies = !using_remote && AzureLoginBrowser::has_cookie_store(profile_name);
+    validate_headless_session_policy(
+        profile_name,
+        headless,
+        remember_me,
+        using_remote,
+        has_cookies,
+    )?;
     if headless && !using_remote {
-        let has_cookies = AzureLoginBrowser::has_cookie_store(profile_name);
         let has_session = config::chromium_data_dir(profile_name)
             .map(|d| d.exists())
             .unwrap_or(false);
@@ -263,16 +269,23 @@ async fn refresh_credentials(
     Ok(outcome.credentials)
 }
 
+/// Refuse a local headless refresh that cannot sign in.
+///
+/// With `remember_me = false`, Chrome starts from a temporary profile, so the
+/// only session it can use is a saved cookie store (`cookies.enc`, for example
+/// from a remote Chrome sign-in), injected into that profile. Without one the
+/// headless browser could only time out. Remote Chrome manages its own session.
 fn validate_headless_session_policy(
     profile_name: &str,
     headless: bool,
     remember_me: bool,
     using_remote: bool,
+    has_cookie_store: bool,
 ) -> Result<()> {
-    if headless && !remember_me && !using_remote {
+    if headless && !remember_me && !using_remote && !has_cookie_store {
         return Err(AwzarsError::Config(format!(
-            "Profile '{profile_name}' sets remember_me = false, which cannot refresh \
-             a local headless browser session. Set remember_me = true and run \
+            "Profile '{profile_name}' sets remember_me = false and has no saved browser \
+             session, so a local headless refresh cannot sign in. Set remember_me = true and run \
              `awzars login --profile {profile_name} --remember-me`, or set headless = false \
              to sign in using a visible browser."
         )));
@@ -290,7 +303,8 @@ mod tests {
 
     #[test]
     fn local_headless_refresh_requires_session_persistence() {
-        let error = validate_headless_session_policy("work", true, false, false).unwrap_err();
+        let error =
+            validate_headless_session_policy("work", true, false, false, false).unwrap_err();
         assert!(matches!(error, AwzarsError::Config(_)));
         assert!(error.to_string().contains("remember_me = false"));
         for (headless, remembered, remote) in [
@@ -298,8 +312,15 @@ mod tests {
             (false, false, false),
             (true, false, true),
         ] {
-            validate_headless_session_policy("work", headless, remembered, remote).unwrap();
+            validate_headless_session_policy("work", headless, remembered, remote, false).unwrap();
         }
+    }
+
+    #[test]
+    fn saved_cookie_store_allows_headless_refresh_without_remember_me() {
+        // remember_me = false starts Chrome from a temporary profile; a saved
+        // cookies.enc is injected into it, so the refresh can still sign in.
+        validate_headless_session_policy("work", true, false, false, true).unwrap();
     }
 
     #[tokio::test]

@@ -71,7 +71,7 @@ credential_process = /usr/local/bin/awzars credential-process --profile work
 - **Defaults to headless + remember-me**: When credentials expire, it automatically attempts silent headless re-authentication using saved browser cookies (no config needed)
 - **Pre-flight check**: Before launching a browser, verifies a session exists. Returns a clear error if no prior `awzars login --remember-me` session is found
 - **Skips check for remote Chrome**: When `CHROME_REMOTE_URL` is set, connects to remote Chrome directly (no local session needed)
-- **Explicitly disabled persistence**: local headless refresh with `remember_me = false` fails before launching Chrome. Visible and remote browsers remain supported.
+- **Explicitly disabled persistence**: local headless refresh with `remember_me = false` fails before launching Chrome unless a cookie store (`cookies.enc`) exists; with one, its cookies are injected into a temporary profile (and not re-saved). Visible and remote browsers remain supported.
 - **Keychain write failure after sign-in**: returns the issued credentials with a warning; failure to save does not discard them.
 
 ```bash
