@@ -43,12 +43,16 @@ profile password/AI locks and the default-off MCP eligibility switch are unchang
 
 `scripts/update_aws_read_catalog.py` reads the public
 [AWS service reference](https://docs.aws.amazon.com/service-authorization/latest/reference/service-reference.html),
-with no AWS credentials. It pins the retrieval time in
-`src/auth/aws/read_only/catalog.json`, one entry per line so that a change to
-one operation is a one-line diff. A unit test pins the file's SHA-256, and CI
-runs `scripts/update_aws_read_catalog.py --check`, which fails when the committed
-catalog does not match the script's current rules. `--refilter` applies new rules
-to the pinned file without network access. Updates are explicit source changes,
+with no AWS credentials. It pins the retrieval time and the approved operations
+in `src/auth/aws/read_only/catalog.json`, the only file compiled into the
+binary. Every excluded operation and its reason is written to the sibling
+`catalog-excluded.json`, which is kept for review and refiltering and never
+embedded. Both files hold one entry per line so that a change to one operation
+is a one-line diff. A unit test pins the SHA-256 of `catalog.json`, and CI
+runs `scripts/update_aws_read_catalog.py --check`, which fails when either
+committed file does not match the script's current rules. `--refilter` applies
+new rules to the pinned files without network access; entries only move from
+the approved operations to the exclusion list. Updates are explicit source changes,
 never downloaded or auto-approved at credential issuance.
 
 Every mapped IAM action must have explicit false values for write, permission

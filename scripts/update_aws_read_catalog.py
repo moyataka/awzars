@@ -8,9 +8,16 @@ The exclusions are a reviewed best-effort filter, not a guarantee: AWS reads
 whose responses can carry secrets are excluded when they are known. Each
 read-only target still lists the operations it allows (`aws_read_operations`).
 
+The catalog is written as two files. FILE (`catalog.json`) holds what the
+binary embeds: the approved operations, their services and the snapshot
+metadata. The sibling `FILE-excluded` (`catalog-excluded.json`) lists every
+excluded operation with its reason; it is kept for review and refiltering
+only and is never compiled in.
+
 `--refilter FILE` applies the current rules to a pinned catalog without
-network access. `--check FILE` fails when the file differs from that result,
-so CI can prove the committed catalog matches the rules in this script.
+network access and rewrites both files. `--check FILE` fails when either file
+differs from that result, so CI can prove the committed catalog matches the
+rules in this script.
 """
 
 import argparse
@@ -204,12 +211,25 @@ def build_catalog(references, retrieved):
     })
 
 
-def load(text):
-    """Read a pinned catalog. `excluded` is stored as one
-    {"operation", "reason"} object per line, so no operation name sits where
-    secret scanners expect a credential key; in memory it maps each operation
-    to its reason."""
+def excluded_path(path):
+    """The review-only exclusion list kept next to the catalog at `path`."""
+    return path.with_name(path.stem + "-excluded" + path.suffix)
+
+
+def load(text, excluded_text=None):
+    """Read a pinned catalog and its exclusion list.
+
+    `excluded_text` is the content of the `-excluded` file. A catalog written
+    before the split carries `excluded` inline and is read without one.
+    `excluded` is stored as one {"operation", "reason"} object per line, so no
+    operation name sits where secret scanners expect a credential key; in
+    memory it maps each operation to its reason."""
     catalog = json.loads(text)
+    if excluded_text is not None:
+        if "excluded" in catalog:
+            raise ValueError("Exclusions are present in both the catalog and its -excluded file")
+        catalog["excluded"] = json.loads(excluded_text)["excluded"]
+    catalog.setdefault("excluded", {})
     if isinstance(catalog.get("excluded"), list):
         catalog["excluded"] = {item["operation"]: item["reason"] for item in catalog["excluded"]}
     return catalog
@@ -239,8 +259,16 @@ def refilter(catalog):
 
 
 def encode(catalog):
-    """Serialize with one operation, exclusion or source hash per line, so a
-    change to any single entry shows up as a one-line diff."""
+    """Serialize a catalog as the pair (embedded catalog, exclusion list).
+
+    Only the first is compiled into the binary; `excluded` goes to the second."""
+    embedded = {key: value for key, value in catalog.items() if key != "excluded"}
+    return encode_document(embedded), encode_document({"excluded": catalog.get("excluded", {})})
+
+
+def encode_document(catalog):
+    """Serialize with one operation or exclusion per line, so a change to any
+    single entry shows up as a one-line diff."""
     compact = {"sort_keys": True, "separators": (",", ":")}
     parts = []
     for key in sorted(catalog):
@@ -265,36 +293,53 @@ def encode(catalog):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--output", type=pathlib.Path, help="download and write a new catalog")
-    mode.add_argument("--refilter", type=pathlib.Path, help="apply current rules to a pinned catalog in place")
-    mode.add_argument("--check", type=pathlib.Path, help="fail if a pinned catalog differs from --refilter")
+    mode.add_argument("--output", type=pathlib.Path,
+                      help="download and write a new catalog and its -excluded file")
+    mode.add_argument("--refilter", type=pathlib.Path,
+                      help="apply current rules to a pinned catalog and its -excluded file in place")
+    mode.add_argument("--check", type=pathlib.Path,
+                      help="fail if a pinned catalog or its -excluded file differs from --refilter")
     arguments = parser.parse_args()
     pinned = arguments.refilter or arguments.check
     if pinned:
-        current = pinned.read_text()
-        expected = encode(refilter(load(current)))
+        excluded_file = excluded_path(pinned)
+        current = (pinned.read_text(), excluded_file.read_text() if excluded_file.exists() else None)
+        expected = encode(refilter(load(*current)))
         if arguments.check:
-            if current != expected:
-                raise SystemExit(f"{pinned} does not match the current rules; run --refilter and review the diff")
-            print(json.dumps({"checked": str(pinned), "read_operations": len(load(current)["operations"])}))
+            for path, have, want in zip((pinned, excluded_file), current, expected):
+                if have != want:
+                    raise SystemExit(f"{path} does not match the current rules; run --refilter and review the diff")
+            checked = load(*current)
+            print(json.dumps({
+                "checked": [str(pinned), str(excluded_file)],
+                "read_operations": len(checked["operations"]),
+                "excluded_operations": len(checked["excluded"]),
+            }))
             return
-        pinned.write_text(expected)
-        print(json.dumps({"read_operations": len(load(expected)["operations"])}))
+        pinned.write_text(expected[0])
+        excluded_file.write_text(expected[1])
+        written = load(*expected)
+        print(json.dumps({
+            "read_operations": len(written["operations"]),
+            "excluded_operations": len(written["excluded"]),
+        }))
         return
     inventory, _ = download(SOURCE + "service-list.json")
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         fetched = list(executor.map(lambda item: download(item["url"]), inventory))
     references = {item["service"]: document for item, (document, _) in zip(inventory, fetched)}
     catalog = build_catalog(references, datetime.datetime.now(datetime.timezone.utc).isoformat())
-    encoded = encode(catalog)
+    encoded, encoded_excluded = encode(catalog)
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(encoded)
+    excluded_path(arguments.output).write_text(encoded_excluded)
     print(json.dumps({
         "reference_services": len(references),
         "supported_sdk_services": len(catalog["services"]),
         "read_operations": len(catalog["operations"]),
         "excluded_operations": len(catalog["excluded"]),
         "bytes": len(encoded),
+        "excluded_bytes": len(encoded_excluded),
     }))
 
 

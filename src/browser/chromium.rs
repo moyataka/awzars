@@ -158,6 +158,52 @@ fn decode_cookie_store(
     Ok(Some(store))
 }
 
+/// Serialize a cookie store as JSON into a buffer allocated once at its
+/// final size.
+///
+/// A `Vec` that grows frees each smaller allocation without wiping it, so
+/// earlier copies of the cookie values would stay in freed heap memory;
+/// `Zeroizing` wipes only the last one. The size is measured first, then the
+/// JSON is written into a buffer that refuses to grow.
+fn cookie_store_json(store: &CookieStore) -> Result<Zeroizing<Vec<u8>>> {
+    let mut length = ByteCounter(0);
+    serde_json::to_writer(&mut length, store)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(length.0));
+    serde_json::to_writer(FixedCapacityWriter(&mut json), store)?;
+    Ok(json)
+}
+
+/// Counts the bytes written to it and keeps none.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Appends to a `Vec` only within its capacity, so it is never reallocated.
+struct FixedCapacityWriter<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for FixedCapacityWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.0.capacity() - self.0.len() {
+            return Err(std::io::Error::other(
+                "serialized cookie store outgrew its buffer",
+            ));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Decide whether a cookie-injection failure stops the sign-in.
 ///
 /// Headless sign-in cannot succeed without the cookies, so it fails now
@@ -626,8 +672,7 @@ impl AzureLoginBrowser {
             saved_at: jiff::Timestamp::now().to_string(),
             cookies: filtered,
         };
-        let mut json = Zeroizing::new(Vec::new());
-        serde_json::to_writer(&mut *json, &store)?;
+        let json = cookie_store_json(&store)?;
 
         // Encrypt the cookie payload
         let encrypted = super::cookie_crypto::encrypt(&self.profile, &json)?;
@@ -1254,6 +1299,51 @@ mod tests {
             "logged: {:?}",
             logged
         );
+    }
+
+    fn sample_cookie_store(count: usize) -> CookieStore {
+        CookieStore {
+            version: 1,
+            saved_at: "2026-01-01T00:00:00Z".into(),
+            cookies: (0..count)
+                .map(|index| SavedCookie {
+                    name: format!("cookie-{index}"),
+                    // Quotes, backslashes, control and non-ASCII characters
+                    // make the encoder write in many small pieces.
+                    value: "v\"\\\u{1}\u{e9}".repeat(40),
+                    domain: ".login.microsoftonline.com".into(),
+                    path: "/".into(),
+                    expires: -1.0,
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("None".into()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cookie_json_is_written_into_a_buffer_sized_up_front() {
+        for count in [0, 1, 50] {
+            let store = sample_cookie_store(count);
+            let json = cookie_store_json(&store).unwrap();
+            assert_eq!(json.as_slice(), serde_json::to_vec(&store).unwrap());
+            // Vec::with_capacity allocates exactly the requested capacity, so
+            // a buffer that grew would show spare capacity here.
+            assert_eq!(json.capacity(), json.len(), "{count} cookies");
+        }
+    }
+
+    #[test]
+    fn fixed_capacity_writer_refuses_to_reallocate() {
+        use std::io::Write;
+        let mut buffer = Vec::with_capacity(4);
+        let address = buffer.as_ptr();
+        let mut writer = FixedCapacityWriter(&mut buffer);
+        writer.write_all(b"abcd").unwrap();
+        assert!(writer.write_all(b"e").is_err());
+        assert_eq!(buffer, b"abcd");
+        assert_eq!((buffer.capacity(), buffer.as_ptr()), (4, address));
     }
 
     #[test]

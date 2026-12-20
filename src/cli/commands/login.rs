@@ -554,16 +554,21 @@ pub(super) fn persist_credentials(
     identity: &str,
 ) -> Result<()> {
     CacheHandle::new(profile)?.store(credentials, identity)?;
-    if KeyringStorage::new(profile)?
-        .store_credentials(credentials, identity)
-        .is_err()
-    {
-        tracing::warn!(
-            "Sign-in succeeded, but the OS keyring could not save the credentials. \
-             Returning them for this request; the next process may need to sign in again."
-        );
+    if let Err(error) = KeyringStorage::new(profile)?.store_credentials(credentials, identity) {
+        tracing::warn!("{}", keyring_save_warning(&error));
     }
     Ok(())
+}
+
+/// The warning for issued credentials the OS keyring could not save. The
+/// keyring error carries the platform's reason (for example a locked keychain
+/// or a refused access prompt), never the credential values.
+fn keyring_save_warning(error: &AwzarsError) -> String {
+    format!(
+        "Sign-in succeeded, but the OS keyring could not save the credentials. \
+         Returning them for this request; the next process may need to sign in again. \
+         Cause: {error}"
+    )
 }
 
 /// Execute the login command
@@ -969,6 +974,28 @@ mod tests {
         let output = serde_json::to_value(&cached).unwrap();
         assert_eq!(output["Version"], 1);
         assert_eq!(output["AccessKeyId"], credentials.access_key_id);
+    }
+
+    #[test]
+    fn keychain_write_failure_warning_names_the_keychain_error() {
+        crate::storage::keyring::test_keychain::install();
+        let credentials = credentials("warned-about-storage-failure");
+        crate::storage::keyring::test_keychain::fail_writes(true);
+        let error = KeyringStorage::new("warned-keychain-write")
+            .unwrap()
+            .store_credentials(&credentials, "identity")
+            .unwrap_err();
+        crate::storage::keyring::test_keychain::fail_writes(false);
+
+        let warning = keyring_save_warning(&error);
+        assert!(
+            warning.contains("could not save the credentials"),
+            "{warning}"
+        );
+        // The test keychain refuses writes with this platform error.
+        assert!(warning.contains("write refused"), "{warning}");
+        assert!(!warning.contains(&credentials.secret_access_key));
+        assert!(!warning.contains(credentials.session_token.as_deref().unwrap()));
     }
 
     #[tokio::test]
