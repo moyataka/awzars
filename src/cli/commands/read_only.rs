@@ -38,7 +38,8 @@ pub async fn execute(args: &Args) -> Result<()> {
             aws_operation.as_ref(),
         )?;
         drop(secret);
-        let credentials = super::credential_process::issue_mcp_credentials(&request).await?;
+        let credentials =
+            super::credential_process::issue_mcp_credentials(&request, client).await?;
         return deliver_mcp_credentials(&request, &credentials, std::io::stdout().lock());
     }
     let access = profile.read_only.as_ref().ok_or_else(|| {

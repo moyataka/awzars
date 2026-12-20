@@ -77,13 +77,15 @@ pub(super) async fn load_credentials(
 }
 
 /// The authenticated path can return only policy-restricted final credentials.
+/// `client` is the name `authenticated` was verified against; it is recorded
+/// in the session name.
 pub(super) async fn issue_mcp_credentials(
     authenticated: &crate::config::AuthenticatedMcpRequest<'_>,
+    client: &crate::auth::mcp::McpClientName,
 ) -> Result<crate::auth::aws::read_only::ReadOnlyCredentials> {
-    issue_mcp_credentials_with(
-        authenticated,
-        crate::auth::aws::read_only::issue_credentials,
-    )
+    issue_mcp_credentials_with(authenticated, |request, source| {
+        crate::auth::aws::read_only::issue_credentials_for_client(request, client, source)
+    })
     .await
 }
 

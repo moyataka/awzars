@@ -88,7 +88,7 @@ async fn authenticated_reads_do_not_open_the_normal_gate_or_return_source_creden
         )
         .unwrap();
     assert!(
-        matches!(issue_mcp_credentials(&request).await, Err(AwzarsError::AwsSts(message)) if message.contains("temporary credentials"))
+        matches!(issue_mcp_credentials(&request, &client).await, Err(AwzarsError::AwsSts(message)) if message.contains("temporary credentials"))
     );
     let after = load_credentials(&args, &profile, false, false, false, false).await;
     assert!(matches!(after, Err(AwzarsError::AiContextBlocked { .. })));
