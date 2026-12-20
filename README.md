@@ -526,7 +526,10 @@ awzars --profile work read-only --target workload --capability s3-list-buckets
 ```
 
 Stdout contains standard AWS credential-process JSON with live temporary keys;
-capture it privately rather than logging or returning it to an agent. The
+capture it privately rather than logging or returning it to an agent. When
+stdout is a terminal, `read-only` refuses unless `--show-secrets` is given.
+Sessions are named `awzars-read-only.<target>` (`.<client>` added for MCP
+clients), so CloudTrail shows which target and client each one served. The
 profile's password and AI gates apply when `--client` is omitted. An explicitly
 enrolled MCP client can authenticate through stdin and obtain only approved
 sessions while normal access stays locked; see below.
@@ -554,9 +557,9 @@ without loading AWS profile, credential or endpoint overrides.
 | `s3-list-buckets` | `s3:ListAllMyBuckets`; account-wide bucket metadata, no object reads |
 | `ec2-describe-instances` | `ec2:DescribeInstances`; all instances in the configured region |
 | `eks-describe-cluster` | `eks:DescribeCluster`; clusters in the final role's account and configured region |
-| `aws-read` | Exact IAM actions mapped to one approved `--aws-operation`; requires explicit target and client opt-in |
+| `aws-read` | Exact IAM actions mapped to one approved `--aws-operation` that the target lists in `aws_read_operations`; optional `aws_read_resources`; requires explicit target and client opt-in |
 
-The pinned catalog currently covers 7,822 operations in 402 AWS SDK service
+The pinned catalog currently covers 7,774 operations in 400 AWS SDK service
 interfaces, including DynamoDB data reads and Personalize recommendations.
 This count describes generated coverage, not a live test or individual security
 audit of every API. `aws-read` never issues one session with every catalog action.
@@ -590,7 +593,10 @@ to read the next page. Operation details include the AWS CLI command and mapped
 IAM actions.
 
 To authorize catalog reads, explicitly add `"aws-read"` to the target's
-`capabilities` and enroll the client with `--capability aws-read`. Existing
+`capabilities`, list the allowed operations in `aws_read_operations` (and
+optionally the allowed resource ARNs in `aws_read_resources`; see the
+[catalog contract](docs/aws-read-catalog.md)), and enroll the client with
+`--capability aws-read`. Existing
 registrations do not gain this capability automatically; changing target
 settings requires re-enrollment. Each private credential request then includes
 `--capability aws-read --aws-operation dynamodb/Query`.
@@ -1214,6 +1220,11 @@ Or require explicit human approval on every call:
   }
 }
 ```
+
+If you use restricted sessions for an MCP server, also deny the agent
+`Bash(awzars read-only *)`, `Bash(awzars enroll-mcp *)` and
+`Bash(awzars set-mcp-access *)`. The MCP server calls `read-only --client`
+itself; the agent never needs to.
 
 ## Requirements
 

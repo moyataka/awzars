@@ -16,8 +16,25 @@ Agent -- typed read --> MCP -- grant + exact operation --> Awzars
 Agent <-- bounded data -- MCP <-- private final credentials
 ```
 
-The target must enable `aws-read`, and the enrolled client must hold that
-capability. Existing grants do not acquire it automatically. Changing a target's
+The target must enable `aws-read` and list every operation it allows in
+`aws_read_operations`; an operation missing from that list is refused even when
+the catalog contains it. `aws_read_resources` optionally limits the session to
+resource ARNs in the target role's account (IAM wildcards inside the resource
+part are allowed, a bare `*` is not):
+
+```toml
+[profiles.work.read_only.targets.workload]
+role_arn = "arn:aws:iam::123456789012:role/ExistingWorkloadRole"
+region = "ap-southeast-1"
+capabilities = ["aws-read"]
+aws_read_operations = ["dynamodb/Query", "s3/GetObject"]
+aws_read_resources = [
+  "arn:aws:dynamodb:ap-southeast-1:123456789012:table/Orders",
+  "arn:aws:s3:::example-bucket/*",
+]
+```
+
+The enrolled client must also hold the capability. Existing grants do not acquire it automatically. Changing a target's
 bound settings invalidates its old registration. Use deliberate deregistration,
 operator configuration changes and registration in the human terminal. Normal
 profile password/AI locks and the default-off MCP eligibility switch are unchanged.
@@ -26,9 +43,13 @@ profile password/AI locks and the default-off MCP eligibility switch are unchang
 
 `scripts/update_aws_read_catalog.py` reads the public
 [AWS service reference](https://docs.aws.amazon.com/service-authorization/latest/reference/service-reference.html),
-with no AWS credentials. It pins the retrieval time and source SHA-256 digests in
-`src/auth/aws/read_only/catalog.json`. Updates are explicit source changes, never
-downloaded or auto-approved at credential issuance.
+with no AWS credentials. It pins the retrieval time in
+`src/auth/aws/read_only/catalog.json`, one entry per line so that a change to
+one operation is a one-line diff. A unit test pins the file's SHA-256, and CI
+runs `scripts/update_aws_read_catalog.py --check`, which fails when the committed
+catalog does not match the script's current rules. `--refilter` applies new rules
+to the pinned file without network access. Updates are explicit source changes,
+never downloaded or auto-approved at credential issuance.
 
 Every mapped IAM action must have explicit false values for write, permission
 management and tagging-only annotations. Missing mappings or classifications
@@ -36,10 +57,18 @@ exclude the operation. A further conservative API-family filter and credential,
 secret and stateful-operation exclusions apply to API names and IAM actions.
 Names alone never approve an operation. Examples rejected include SQS message
 receipt, agent/model execution, starting queries/jobs, certificate private-key
-export, temporary credential retrieval and secret values. This may exclude
-harmless operations too. Ordinary S3 reads exclude Object Lambda permissions.
+export, temporary credential retrieval and secret values. Reads whose responses
+are known to carry credentials, keys, plaintext configuration (for example Lambda
+or ECS environment variables, EC2 user data) or raw data are excluded by name.
+Optional permissions that unlock more than the plain read, such as `logs:Unmask`,
+are never granted. This may exclude harmless operations too. Ordinary S3 reads
+exclude Object Lambda permissions.
 
-The current snapshot contains 7,822 approved operations across 402 SDK service
+These exclusions are a reviewed best-effort filter, not a guarantee that no
+approved response contains a secret: many AWS reads return whatever the account
+stores. List only the operations a consumer needs in `aws_read_operations`.
+
+The current snapshot contains 7,774 approved operations across 400 SDK service
 interfaces. This is generated catalog coverage, not manual review or live
 validation of each API. New AWS services and unclassified APIs fail closed until
 an explicit catalog update. Updates require review and regression tests.
@@ -55,7 +84,10 @@ account checks required by their deployment.
 
 AWS IAM actions can cover several API operations (for example API Gateway's
 `apigateway:GET`). The session is bounded by IAM action granularity, while MCP
-must still execute only the exact approved API. It is not an API-level sandbox.
+must still execute only the exact approved API. Sessions that use
+`apigateway:GET` are explicitly denied the API key and usage-plan key paths.
+Without `aws_read_resources` the allow statement uses `Resource: "*"`, limited
+to the target account by the account condition below. It is not an API-level sandbox.
 The existing role must already permit the action; session policies cannot add
 permissions. Every catalog policy is tested against the STS 2,048-character limit.
 
