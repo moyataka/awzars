@@ -166,8 +166,17 @@ enum SecretDestination<'a> {
 
 impl<'a> SecretDestination<'a> {
     fn from_options(path: Option<&'a Path>, stdout: bool) -> Result<Self> {
+        use std::os::fd::AsFd;
         match (path, stdout) {
-            (None, true) if !std::io::stdout().is_terminal() => Ok(Self::CapturedStdout),
+            (None, true) if is_pipe_or_socket(std::io::stdout().as_fd()) => {
+                Ok(Self::CapturedStdout)
+            }
+            (None, true) => Err(AwzarsError::Config(
+                "--secret-stdout requires stdout to be a pipe or socket read by the MCP setup; \
+                 terminals and redirected files are refused (a redirected file is created with \
+                 the shell umask). Use --secret-file with a new absolute path for a 0600 file."
+                    .into(),
+            )),
             (Some(path), false) => {
                 validate_secret_path(path)?;
                 Ok(Self::File(path))
@@ -177,6 +186,21 @@ impl<'a> SecretDestination<'a> {
             )),
         }
     }
+}
+
+/// Whether `output` is a pipe or socket, the only stdout kinds that hand the
+/// secret straight to a reading process. Terminals, regular files and every
+/// other file type are refused.
+fn is_pipe_or_socket(output: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    output
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|metadata| {
+            let kind = metadata.file_type();
+            kind.is_fifo() || kind.is_socket()
+        })
 }
 
 fn write_registration_secret(secret: &McpSecret, mut output: impl Write) -> Result<()> {
@@ -251,6 +275,25 @@ mod tests {
         assert!(write_new_secret(&path, &McpSecret::generate().unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(validate_secret_path(Path::new("relative.secret")).is_err());
+    }
+
+    #[test]
+    fn secret_stdout_accepts_only_pipes_and_sockets() {
+        use std::os::fd::AsFd;
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(is_pipe_or_socket(writer.as_fd()));
+        assert!(is_pipe_or_socket(reader.as_fd()));
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(is_pipe_or_socket(socket.as_fd()));
+
+        let file = tempfile::tempfile().unwrap();
+        assert!(!is_pipe_or_socket(file.as_fd()));
+        let directory = tempfile::tempdir().unwrap();
+        let directory = std::fs::File::open(directory.path()).unwrap();
+        assert!(!is_pipe_or_socket(directory.as_fd()));
+        // A terminal is a character device, as /dev/null is.
+        let device = std::fs::File::open("/dev/null").unwrap();
+        assert!(!is_pipe_or_socket(device.as_fd()));
     }
 
     #[test]
