@@ -99,15 +99,17 @@ jobs:
 
   pre-commit:
     name: pre-commit
-    # Checks only what a pull request changes; dev/main pushes were checked in their PR.
-    if: github.event_name == 'pull_request'
+    # Pull requests: checks what the PR changes. Pushes to dev/main: checks the pushed range, so
+    # commits pushed directly (without a PR) are secret-scanned too.
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The PR merge commit and its first parent, the base branch.
-          fetch-depth: 2
+          # PR: the merge commit and its first parent, the base branch.
+          # Push: full history, so the commit before the push is available.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
       - name: Install Rust (stable)
         run: |
@@ -118,10 +120,42 @@ jobs:
         run: |
           pipx install pre-commit==4.7.0
           pre-commit --version
-      # Stage the PR's changes on top of the base branch, so every hook sees them the way it sees
+      # Stage the changes under test on top of their base, so every hook sees them the way it sees
       # a local commit. With --from-ref/--to-ref, betterleaks (it scans the staged diff) and
       # check-added-large-files (it checks staged additions) would pass without checking anything.
-      - name: Stage the pull request's changes
-        run: git reset --soft HEAD^1
+      - name: Stage the changes under test
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git reset --soft HEAD^1
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "Checking pushed range $BEFORE..$GITHUB_SHA"
+            git reset --soft "$BEFORE"
+          elif git rev-parse -q --verify HEAD^1 >/dev/null; then
+            # New branch, or the previous tip is gone (force push): check the last commit.
+            echo "No usable 'before' commit; checking the last commit only"
+            git reset --soft HEAD^1
+          else
+            echo "Root commit; checking all files"
+            echo "PRE_COMMIT_ALL_FILES=1" >> "$GITHUB_ENV"
+          fi
       - name: pre-commit run
-        run: pre-commit run --show-diff-on-failure --color=always
+        run: |
+          if [ "${PRE_COMMIT_ALL_FILES:-}" = 1 ]; then set -- --all-files; fi
+          pre-commit run --show-diff-on-failure --color=always "$@"
+
+  python:
+    name: python scripts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python unit tests
+        run: python3 -I -m unittest discover -s tests -p 'test_*.py' -v
+      - name: AWS read-only catalog is up to date
+        run: python3 -I scripts/update_aws_read_catalog.py --check src/auth/aws/read_only/catalog.json
