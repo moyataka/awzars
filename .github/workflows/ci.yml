@@ -119,7 +119,7 @@ jobs:
           pipx install pre-commit==4.7.0
           pre-commit --version
       # Stage the PR's changes on top of the base branch, so every hook sees them the way it sees
-      # a local commit. With --from-ref/--to-ref, gitleaks (it scans the staged diff) and
+      # a local commit. With --from-ref/--to-ref, betterleaks (it scans the staged diff) and
       # check-added-large-files (it checks staged additions) would pass without checking anything.
       - name: Stage the pull request's changes
         run: git reset --soft HEAD^1
