@@ -76,9 +76,9 @@ access logs and ordinary read side effects are not prevented by a read policy.
 These commands do not load profile secrets or contact AWS:
 
 ```fish
-rtk proxy awzars read-catalog
-rtk proxy awzars read-catalog --service dynamodb
-rtk proxy awzars read-catalog --aws-operation dynamodb/Query
+awzars read-catalog
+awzars read-catalog --service dynamodb
+awzars read-catalog --aws-operation dynamodb/Query
 ```
 
 Service pages contain at most 100 operations and a `next_offset`. Descriptors

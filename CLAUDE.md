@@ -141,7 +141,7 @@ src/
 │       ├── handlers.rs          # Per-mode key handlers + form save/refresh
 │       └── render.rs            # Widget construction (impl ConfigManager block)
 └── util/
-    ├── atomic_write.rs          # unlink → O_EXCL|O_NOFOLLOW open → fchmod → rename, used by all on-disk persistence
+    ├── atomic_write.rs          # unique O_EXCL temp file (tempfile) → chmod → fsync → rename, used by all on-disk persistence
     └── perms.rs                 # enforce_perms_no_symlink: symlink-safe chmod helper
     # interrupt.rs defers SIGINT/SIGTERM while browser/terminal cleanup is needed
 ```
@@ -276,8 +276,8 @@ Schema additions on `Profile` (all `Option<_>`, omitted when unset): `lock_verif
 - Ephemeral `--user-data-dir` with `tempfile::TempDir` auto-cleanup (non-remember-me sessions)
 - SAML client-side validation: issuer (URL-normalized), audience, Recipient, time window (30s skew), inverted-time-window rejection. **No XML-DSIG verification client-side** — integrity is delegated to TLS-to-Azure plus AWS STS re-verification in `AssumeRoleWithSAML`.
 - Error messages redacted to avoid leaking tenant IDs, issuer URLs, or Recipient values
-- Safe Rust except for small, `SAFETY`-commented macOS FFI calls in `auth/lock.rs` (`proc_pidinfo`, `sysctlbyname`)
-- CI (`.github/workflows/ci.yml`) runs on push/PR to `dev`/`main` and weekly: `cargo fmt --check` on Linux, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` on Linux and macOS; `cargo deny check`; a static musl build via cargo-zigbuild; and, on pull requests only, the `.pre-commit-config.yaml` hooks on the files the PR changes. Windows is not built in CI yet. Release artifacts are built by `.github/workflows/release.yml` from `v*` tags (see Releasing).
+- Safe Rust except for small, `SAFETY`-commented libc FFI calls: `proc_pidinfo` and `sysctlbyname` (macOS) in `auth/lock.rs`, and `setrlimit(RLIMIT_CORE)` plus Linux-only `prctl(PR_SET_DUMPABLE)` in `auth/mcp.rs` (whose tests also call `getrlimit` and `prctl`)
+- CI (`.github/workflows/ci.yml`) runs on push/PR to `dev`/`main` and weekly: `cargo fmt --check` on Linux, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` on Linux and macOS; `cargo deny check`; a static musl build via cargo-zigbuild; the `.pre-commit-config.yaml` hooks on the changes of a pull request or of a push (the pushed range); and the Python tests plus the AWS read-only catalog check. The Rust toolchain is pinned by `RUST_TOOLCHAIN` in both workflows. Windows is not built in CI yet. Release artifacts are built by `.github/workflows/release.yml` from `v*` tags (see Releasing).
 
 ## Configuration
 

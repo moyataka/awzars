@@ -1160,9 +1160,11 @@ so a persistent session exists for silent refreshes.
   (always on Linux, best-effort on macOS), so a recycled session id does not
   inherit a stale token. A token that fails any check is refused.
 - **TLS 1.2+ via rustls.** No OpenSSL anywhere on the credential path.
-- **Atomic writes with `O_EXCL | O_NOFOLLOW`.** Every persisted secret
+- **Atomic writes through an exclusive temp file.** Every persisted secret
   (`config.toml`, `cookies.enc`, unlock tokens, `~/.aws/config`) goes through
-  `util::atomic_write`, which defeats same-UID symlink-planting.
+  `util::atomic_write`: a uniquely named temp file created with
+  `O_CREAT | O_EXCL` (the `tempfile` crate), synced, then renamed over the
+  target, which defeats same-UID symlink-planting.
 - **Size caps on parsed input.** SAML assertions are rejected before decode
   past 256 KB, `config.toml` reads cap at 1 MiB, and the unlock-token GC
   reads each candidate file with an 8 KiB limit so a planted

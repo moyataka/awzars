@@ -418,6 +418,26 @@ mod tests {
     }
 
     #[test]
+    fn malformed_stored_expirations_are_rejected() {
+        // A local time, a bare date or trailing text is not a valid instant:
+        // the credentials are treated as having no usable expiration (stale),
+        // never as valid until some guessed time.
+        for stored in [
+            "2026-12-20T13:56:25",
+            "2026-12-20",
+            "2026-12-20T13:56:25Zjunk",
+        ] {
+            assert!(stored.parse::<jiff::Timestamp>().is_err(), "{stored}");
+            let output =
+                CredentialProcessOutput::new("test-key", "test-secret").with_expiration(stored);
+            assert!(!output.is_valid(3600), "{stored}");
+            let creds = Credentials::from(output);
+            assert!(creds.expiration.is_none(), "{stored}");
+            assert!(!creds.is_valid(3600), "{stored}");
+        }
+    }
+
+    #[test]
     fn expiration_is_written_in_utc() {
         let creds = Credentials {
             access_key_id: "test-key".to_string(),

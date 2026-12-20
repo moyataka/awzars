@@ -7,6 +7,16 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use zeroize::Zeroizing;
 
+/// Longest password accepted, in bytes. Input is refused once one more byte
+/// has been read.
+const MAX_PASSWORD_BYTES: usize = 8192;
+
+/// Buffer sized for the longest input ever held (`MAX_PASSWORD_BYTES + 1`),
+/// so pushing into it never reallocates and never frees an unwiped copy.
+fn password_buffer() -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(Vec::with_capacity(MAX_PASSWORD_BYTES + 1))
+}
+
 struct TerminalEchoGuard {
     terminal: File,
     original: Termios,
@@ -51,7 +61,7 @@ fn read_from_terminal(terminal: File, prompt: &str) -> Result<Zeroizing<String>>
     let mut terminal = &guard.terminal;
     write!(terminal, "{prompt}: ")?;
     terminal.flush()?;
-    let mut password = Zeroizing::new(Vec::new());
+    let mut password = password_buffer();
     let mut byte = Zeroizing::new([0u8; 1]);
     loop {
         crate::util::interrupt::check()?;
@@ -75,7 +85,7 @@ fn read_from_terminal(terminal: File, prompt: &str) -> Result<Zeroizing<String>>
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
-        if password.len() > 8192 {
+        if password.len() > MAX_PASSWORD_BYTES {
             return Err(AwzarsError::Dialog("Password input is too long".into()));
         }
     }
@@ -94,6 +104,17 @@ mod tests {
     use nix::unistd::Pid;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn password_buffer_never_reallocates_up_to_the_length_cap() {
+        let mut password = password_buffer();
+        let start = password.as_ptr();
+        for _ in 0..=MAX_PASSWORD_BYTES {
+            password.push(b'x');
+        }
+        assert_eq!(password.as_ptr(), start);
+        assert_eq!(password.len(), MAX_PASSWORD_BYTES + 1);
+    }
 
     #[test]
     fn terminal_echo_is_restored_after_password_or_signal() {

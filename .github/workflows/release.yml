@@ -19,6 +19,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # Pinned stable toolchain; bump deliberately (same value in ci.yml).
+  RUST_TOOLCHAIN: "1.99.1"
 
 # No build cache anywhere in this workflow: release binaries are built from a
 # clean state so a cache written by another workflow cannot influence them.
@@ -36,10 +38,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install Rust (stable)
+      - name: Install Rust (pinned)
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Tag matches Cargo.toml version
         id: version
@@ -105,6 +107,11 @@ jobs:
           retention-days: 7
       - name: cargo test
         run: cargo test --all-targets --locked
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo deny check
+        run: cargo deny --locked check
 
   build:
     name: build (${{ matrix.target }})
@@ -131,10 +138,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust (stable + ${{ matrix.target }})
+      - name: Install Rust (pinned + ${{ matrix.target }})
         run: |
-          rustup toolchain install stable --profile minimal -t "$TARGET"
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -t "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
           rustc -vV
       # The verify job tests on Linux only; the macOS binary is tested on the
       # runner that builds it, so a release never depends on another workflow.
