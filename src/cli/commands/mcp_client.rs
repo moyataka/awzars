@@ -30,6 +30,7 @@ pub fn execute(args: &Args) -> Result<()> {
             let (grant, secret) = McpClientGrant::enroll(
                 &args.profile,
                 profile,
+                client,
                 target.clone(),
                 capability.iter().copied().collect(),
             )?;
@@ -37,7 +38,9 @@ pub fn execute(args: &Args) -> Result<()> {
             let _update_guard = management_update_guard()?;
             let mut latest = Config::load()?;
             let current = latest.get_profile_mut(&args.profile)?;
-            if !current.mcp_readonly_accessible || !grant.matches_profile(&args.profile, current)? {
+            if !current.mcp_readonly_accessible
+                || !grant.matches_profile(&args.profile, client, current)?
+            {
                 return Err(AwzarsError::Config(
                     "Profile or target changed during enrollment; retry".into(),
                 ));
@@ -440,6 +443,7 @@ mod tests {
         let (grant, _secret) = McpClientGrant::enroll(
             "work",
             &profile,
+            &enrolled,
             "workload".parse().unwrap(),
             [crate::auth::aws::read_only::ReadOnlyCapability::S3ListBuckets].into(),
         )

@@ -143,27 +143,55 @@ impl From<EnrollmentBinding> for String {
 
 impl EnrollmentBinding {
     /// The state a grant is bound to, signed with the profile's binding key.
-    fn document(profile_name: &str, profile: &Profile, target: &TargetName) -> Result<Vec<u8>> {
+    /// What the binding authenticates: the profile's identity and lock state,
+    /// the target's settings, and the grant itself (client name, target,
+    /// capabilities and secret verifier), so no part of a grant can be
+    /// changed, copied to another client or given another secret.
+    fn document(
+        profile_name: &str,
+        profile: &Profile,
+        client: &McpClientName,
+        target: &TargetName,
+        capabilities: &BTreeSet<ReadOnlyCapability>,
+        verifier: &McpSecretVerifier,
+    ) -> Result<Vec<u8>> {
         let configured = profile
             .read_only
             .as_ref()
             .and_then(|access| access.targets.get(target))
             .ok_or(AwzarsError::McpAuthentication)?;
         Ok(serde_json::to_vec(&(
-            "awzars-mcp-enrollment-v2",
+            "awzars-mcp-enrollment-v3",
             profile_name,
             &profile.azure.tenant_id,
             &profile.azure.app_id_uri,
             &profile.role_arn,
             &profile.lock_verifier,
+            client,
             target,
             configured,
+            capabilities,
+            verifier,
         ))?)
     }
 
-    fn sign(profile_name: &str, profile: &Profile, target: &TargetName) -> Result<Self> {
+    fn sign(
+        profile_name: &str,
+        profile: &Profile,
+        client: &McpClientName,
+        target: &TargetName,
+        capabilities: &BTreeSet<ReadOnlyCapability>,
+        verifier: &McpSecretVerifier,
+    ) -> Result<Self> {
         let key = binding_key(profile_name, true)?;
-        let document = Self::document(profile_name, profile, target)?;
+        let document = Self::document(
+            profile_name,
+            profile,
+            client,
+            target,
+            capabilities,
+            verifier,
+        )?;
         Ok(Self(
             binding_mac(&key, &document)?
                 .finalize()
@@ -175,9 +203,22 @@ impl EnrollmentBinding {
     }
 
     /// Constant-time check of the binding against the current profile state.
-    fn verify(&self, profile_name: &str, profile: &Profile, target: &TargetName) -> Result<bool> {
+    fn verify(
+        &self,
+        profile_name: &str,
+        profile: &Profile,
+        client: &McpClientName,
+        grant: &McpClientGrant,
+    ) -> Result<bool> {
         let key = binding_key(profile_name, false)?;
-        let document = Self::document(profile_name, profile, target)?;
+        let document = Self::document(
+            profile_name,
+            profile,
+            client,
+            &grant.target,
+            &grant.capabilities,
+            &grant.secret_verifier,
+        )?;
         let Some(tag) = decode_hex(&self.0) else {
             return Ok(false);
         };
@@ -189,6 +230,7 @@ impl McpClientGrant {
     pub(crate) fn enroll(
         profile_name: &str,
         profile: &Profile,
+        client: &McpClientName,
         target: TargetName,
         capabilities: BTreeSet<ReadOnlyCapability>,
     ) -> Result<(Self, McpSecret)> {
@@ -207,19 +249,35 @@ impl McpClientGrant {
             access.require_capability(&target, *capability)?;
         }
         let secret = McpSecret::generate()?;
+        let secret_verifier = secret.verifier()?;
+        let binding = EnrollmentBinding::sign(
+            profile_name,
+            profile,
+            client,
+            &target,
+            &capabilities,
+            &secret_verifier,
+        )?;
         Ok((
             Self {
-                binding: EnrollmentBinding::sign(profile_name, profile, &target)?,
+                binding,
                 target,
                 capabilities,
-                secret_verifier: secret.verifier()?,
+                secret_verifier,
             },
             secret,
         ))
     }
 
-    pub(crate) fn matches_profile(&self, profile_name: &str, profile: &Profile) -> Result<bool> {
-        self.binding.verify(profile_name, profile, &self.target)
+    /// Whether this grant, stored under `client`, was enrolled for the
+    /// profile's current state and has not been edited since.
+    pub(crate) fn matches_profile(
+        &self,
+        profile_name: &str,
+        client: &McpClientName,
+        profile: &Profile,
+    ) -> Result<bool> {
+        self.binding.verify(profile_name, profile, client, self)
     }
 }
 
@@ -250,7 +308,9 @@ impl AuthenticatedMcpRequest<'_> {
             .and_then(|access| access.clients.get(&self.client));
         if !current.mcp_readonly_accessible
             || current_grant != Some(self.grant)
-            || !self.grant.matches_profile(self.profile_name, current)?
+            || !self
+                .grant
+                .matches_profile(self.profile_name, &self.client, current)?
         {
             return Err(AwzarsError::McpAuthentication);
         }
@@ -292,7 +352,7 @@ impl Profile {
             .ok_or(AwzarsError::McpAuthentication)?;
         if &grant.target != target
             || !grant.capabilities.contains(&capability)
-            || !grant.matches_profile(profile_name, self)?
+            || !grant.matches_profile(profile_name, client, self)?
             || !grant.secret_verifier.verifies(secret)
         {
             return Err(AwzarsError::McpAuthentication);
