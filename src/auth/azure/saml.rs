@@ -236,6 +236,7 @@ fn find_assertion_node<'a, 'input>(
 /// Extract roles from the scoped SAML `<Assertion>` subtree.
 fn extract_roles(assertion: Node) -> Result<HashMap<String, String>> {
     let mut roles = HashMap::new();
+    let mut other_partition = 0;
 
     for node in assertion.descendants() {
         if !is_saml_tag(&node, "AttributeStatement") {
@@ -249,7 +250,11 @@ fn extract_roles(assertion: Node) -> Result<HashMap<String, String>> {
                 if is_saml_tag(&value, "AttributeValue") {
                     if let Some(text) = value.text() {
                         if let Some((role, principal)) = parse_role_value(text) {
-                            roles.insert(role, principal);
+                            if is_supported_partition(&role) && is_supported_partition(&principal) {
+                                roles.insert(role, principal);
+                            } else {
+                                other_partition += 1;
+                            }
                         }
                     }
                 }
@@ -257,11 +262,29 @@ fn extract_roles(assertion: Node) -> Result<HashMap<String, String>> {
         }
     }
 
+    if other_partition > 0 {
+        tracing::warn!(
+            "Ignoring {} SAML role(s) outside the `aws` partition",
+            other_partition
+        );
+        if roles.is_empty() {
+            return Err(AwzarsError::Saml(
+                "SAML assertion offers only roles outside the `aws` partition; \
+                 only the `aws` partition is supported (aws-cn and aws-us-gov are not)"
+                    .to_string(),
+            ));
+        }
+    }
     if roles.is_empty() {
         tracing::warn!("No AWS roles found in SAML assertion");
     }
 
     Ok(roles)
+}
+
+/// Whether an ARN already accepted by [`IamArn::parse`] is in the `aws` partition.
+fn is_supported_partition(arn: &str) -> bool {
+    IamArn::parse(arn).is_some_and(IamArn::is_supported_partition)
 }
 
 /// Check if an attribute is the AWS Role attribute
@@ -319,15 +342,24 @@ fn extract_conditions(assertion: Node) -> Result<SamlConditions> {
             continue;
         }
 
+        // A present but unparsable timestamp is rejected, not treated as absent.
         if let Some(nb) = node.attribute("NotBefore") {
-            out.not_before = DateTime::parse_from_rfc3339(nb)
-                .map(|dt| dt.with_timezone(&Utc))
-                .ok();
+            out.not_before = Some(
+                DateTime::parse_from_rfc3339(nb)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|_| {
+                        AwzarsError::Saml("SAML NotBefore is not a valid timestamp".to_string())
+                    })?,
+            );
         }
         if let Some(na) = node.attribute("NotOnOrAfter") {
-            out.not_on_or_after = DateTime::parse_from_rfc3339(na)
-                .map(|dt| dt.with_timezone(&Utc))
-                .ok();
+            out.not_on_or_after = Some(
+                DateTime::parse_from_rfc3339(na)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|_| {
+                        AwzarsError::Saml("SAML NotOnOrAfter is not a valid timestamp".to_string())
+                    })?,
+            );
         }
 
         for restriction in node.children() {
@@ -415,7 +447,7 @@ mod tests {
     #[test]
     fn role_order_is_stable_across_assertions_and_input_order() {
         let roles = [
-            "arn:aws-us-gov:iam::111111111111:role/Alpha",
+            "arn:aws:iam::111111111111:role/Alpha",
             "arn:aws:iam::111111111111:role/Zebra",
             "arn:aws:iam::222222222222:role/Alpha",
         ];
@@ -466,25 +498,99 @@ mod tests {
     }
 
     #[test]
-    fn role_pairs_accept_both_orders_and_supported_partitions() {
+    fn role_pairs_accept_both_orders() {
         let original = "arn:aws:iam::123456789012:role/MyRole,arn:aws:iam::123456789012:saml-provider/MyProvider";
-        for partition in ["aws", "aws-cn", "aws-us-gov"] {
-            let role = format!("arn:{partition}:iam::123456789012:role/team/MyRole");
+        let role = "arn:aws:iam::123456789012:role/team/MyRole";
+        let provider = "arn:aws:iam::123456789012:saml-provider/MyProvider";
+        for pair in [
+            format!("{role},{provider}"),
+            format!(" {provider}, {role} "),
+        ] {
+            let assertion = SamlAssertion::parse(
+                &encode(&valid_xml().replace(original, &pair)),
+                TENANT_ID,
+                AUDIENCE,
+            )
+            .unwrap();
+            assert_eq!(
+                assertion.principal_for_role(role),
+                Some(provider.to_string())
+            );
+            assert_eq!(crate::cli::args::parse_role_arn(role).unwrap(), role);
+        }
+    }
+
+    #[test]
+    fn roles_outside_the_aws_partition_are_rejected() {
+        let original = "<saml:AttributeValue>arn:aws:iam::123456789012:role/MyRole,arn:aws:iam::123456789012:saml-provider/MyProvider</saml:AttributeValue>";
+        let aws_role = "arn:aws:iam::123456789012:role/MyRole";
+        for partition in ["aws-cn", "aws-us-gov"] {
+            let role = format!("arn:{partition}:iam::123456789012:role/MyRole");
             let provider = format!("arn:{partition}:iam::123456789012:saml-provider/MyProvider");
-            for pair in [
-                format!("{role},{provider}"),
-                format!(" {provider}, {role} "),
-            ] {
-                let assertion = SamlAssertion::parse(
+            let other = format!("<saml:AttributeValue>{role},{provider}</saml:AttributeValue>");
+
+            // Only roles in another partition: the assertion is rejected.
+            let err = SamlAssertion::parse(
+                &encode(&valid_xml().replace(original, &other)),
+                TENANT_ID,
+                AUDIENCE,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AwzarsError::Saml(ref m) if m.contains("only the `aws` partition")),
+                "{err}"
+            );
+
+            // Mixed with an `aws` role: only the `aws` role is offered.
+            let assertion = SamlAssertion::parse(
+                &encode(&valid_xml().replace(original, &format!("{original}{other}"))),
+                TENANT_ID,
+                AUDIENCE,
+            )
+            .unwrap();
+            let roles: Vec<_> = assertion.roles().into_iter().map(|(r, _)| r).collect();
+            assert_eq!(roles, vec![aws_role.to_string()]);
+
+            // A role ARN from a flag, the configure prompt or the TUI form.
+            let message = crate::cli::args::parse_role_arn(&role).unwrap_err();
+            assert!(message.contains("only the `aws` partition"), "{message}");
+        }
+    }
+
+    #[test]
+    fn role_pairs_with_one_arn_outside_the_aws_partition_are_rejected() {
+        let original = "<saml:AttributeValue>arn:aws:iam::123456789012:role/MyRole,arn:aws:iam::123456789012:saml-provider/MyProvider</saml:AttributeValue>";
+        for partition in ["aws-cn", "aws-us-gov"] {
+            for (role_partition, provider_partition) in [("aws", partition), (partition, "aws")] {
+                let pair = format!(
+                    "<saml:AttributeValue>arn:{role_partition}:iam::123456789012:role/MyRole,\
+                     arn:{provider_partition}:iam::123456789012:saml-provider/MyProvider\
+                     </saml:AttributeValue>"
+                );
+                let err = SamlAssertion::parse(
                     &encode(&valid_xml().replace(original, &pair)),
                     TENANT_ID,
                     AUDIENCE,
                 )
-                .unwrap();
-                assert_eq!(assertion.principal_for_role(&role), Some(provider.clone()));
-                assert_eq!(crate::cli::args::parse_role_arn(&role).unwrap(), role);
+                .unwrap_err();
+                assert!(
+                    matches!(err, AwzarsError::Saml(ref m) if m.contains("only the `aws` partition")),
+                    "{role_partition}/{provider_partition}: {err}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn assertion_without_roles_is_not_a_partition_error() {
+        let original = "<saml:AttributeValue>arn:aws:iam::123456789012:role/MyRole,arn:aws:iam::123456789012:saml-provider/MyProvider</saml:AttributeValue>";
+        let assertion = SamlAssertion::parse(
+            &encode(&valid_xml().replace(original, "")),
+            TENANT_ID,
+            AUDIENCE,
+        )
+        .unwrap();
+        assert!(assertion.roles().is_empty());
     }
 
     #[test]
@@ -527,6 +633,30 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_accepts_urn_and_escaped_ampersand_audience() {
+        // The audience is compared as an exact string, with no URL
+        // normalisation, so a urn: app ID URI matches; XML entities in the
+        // assertion are decoded before the comparison.
+        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let issuer = format!("https://sts.windows.net/{}/", TENANT_ID);
+        for (in_xml, expected) in [
+            ("urn:amazon:webservices", "urn:amazon:webservices"),
+            ("urn:example:a&amp;b", "urn:example:a&b"),
+            (
+                "https://example.com/saml?a=1&amp;b=2",
+                "https://example.com/saml?a=1&b=2",
+            ),
+        ] {
+            let xml = build_assertion_xml(&issuer, in_xml, &nb, &na);
+            assert!(
+                SamlAssertion::parse(&encode(&xml), TENANT_ID, expected).is_ok(),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_rejects_wrong_audience() {
         let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
         let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
@@ -566,6 +696,31 @@ mod tests {
         );
         let err = SamlAssertion::parse(&encode(&xml), TENANT_ID, AUDIENCE).unwrap_err();
         assert!(matches!(err, AwzarsError::Saml(ref m) if m.contains("not yet valid")));
+    }
+
+    #[test]
+    fn test_parse_rejects_unparsable_time_window() {
+        let nb = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let na = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let issuer = format!("https://sts.windows.net/{}/", TENANT_ID);
+        for (not_before, not_on_or_after, attribute) in [
+            ("not-a-timestamp", na.as_str(), "NotBefore"),
+            (nb.as_str(), "not-a-timestamp", "NotOnOrAfter"),
+        ] {
+            let xml = build_assertion_xml(&issuer, AUDIENCE, not_before, not_on_or_after);
+            let err = SamlAssertion::parse(&encode(&xml), TENANT_ID, AUDIENCE).unwrap_err();
+            assert!(
+                matches!(err, AwzarsError::Saml(ref m)
+                    if m.contains(attribute) && !m.contains("not-a-timestamp")),
+                "{err}"
+            );
+        }
+
+        // Absent attributes are still accepted.
+        let xml = build_assertion_xml(&issuer, AUDIENCE, "", "")
+            .replace(r#" NotBefore="" NotOnOrAfter="""#, "");
+        let assertion = SamlAssertion::parse(&encode(&xml), TENANT_ID, AUDIENCE).unwrap();
+        assert!(assertion.expiration().is_none());
     }
 
     #[test]

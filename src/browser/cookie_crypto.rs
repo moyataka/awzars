@@ -25,7 +25,7 @@ use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU8;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use zeroize::{Zeroize, Zeroizing};
 
 /// How long a key remains the "current" key before rotation triggers.
@@ -48,6 +48,7 @@ struct KeyStoreJson {
 
 /// In-memory keystore. `Zeroizing<[u8; 32]>` ensures key material is wiped
 /// when the entry is dropped (eviction, replacement, or process cleanup).
+#[derive(Clone)]
 struct CachedStore {
     current: NonZeroU8,
     keys: BTreeMap<u8, Zeroizing<[u8; 32]>>,
@@ -57,6 +58,12 @@ struct CachedStore {
 /// Per-process cache of keystores. Avoids repeated keyring reads (and on
 /// macOS, repeated Keychain dialogs) within a single login flow.
 static STORE_CACHE: Mutex<Option<HashMap<String, CachedStore>>> = Mutex::new(None);
+
+/// Makes `encrypt` calls take turns loading, rotating and saving a keystore,
+/// so two threads never load, create or rotate the same one at once.
+/// `STORE_CACHE` is never held across a keychain read (which can wait on a
+/// macOS prompt), so `decrypt` and `cleanup_keys` don't wait behind one.
+static KEYSTORE_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_unix_secs() -> i64 {
     chrono::Utc::now().timestamp()
@@ -172,24 +179,46 @@ fn load_or_init_store(profile: &str) -> Result<CachedStore> {
     load_or_init_from_entry(&entry, now_unix_secs())
 }
 
+/// Load the keystore for decrypting. Unlike `load_or_init_store`, a missing
+/// keystore is an error and nothing is created: a new key could never decrypt
+/// an existing cookie file.
+fn load_store(profile: &str) -> Result<CachedStore> {
+    let keyring = KeyringStorage::new(profile)?;
+    let entry = keyring.entry_for_field("cookie_key")?;
+    load_from_entry(&entry, now_unix_secs())?.ok_or_else(|| {
+        AwzarsError::Storage(
+            "No cookie encryption key in the keyring (deleted, or never created) \
+             — re-authenticate to regenerate"
+                .into(),
+        )
+    })
+}
+
+/// Load the keystore from `entry`, or `None` when the entry does not exist.
+/// Any other keychain read error is returned.
+fn load_from_entry(entry: &Entry, now: i64) -> Result<Option<CachedStore>> {
+    // `read_secret` returns the value wrapped in `Zeroizing`, so the
+    // base64-encoded cookie keys are wiped from heap after we parse.
+    let Some(value) = read_secret(entry, "the cookie encryption key")? else {
+        return Ok(None);
+    };
+    let store = parse_keystore(&value, now)?;
+    // If we read the legacy single-key format, persist the JSON
+    // version so the next read takes the fast path.
+    let is_legacy = serde_json::from_str::<KeyStoreJson>(&value).is_err();
+    if is_legacy {
+        save_keystore_to_entry(entry, &store)?;
+    }
+    Ok(Some(store))
+}
+
 /// Load the keystore from `entry`, creating and saving a new one only when
 /// the entry does not exist. Any other keychain read error is returned and
 /// nothing is written, so an existing keystore is never replaced because it
 /// could not be read.
 fn load_or_init_from_entry(entry: &Entry, now: i64) -> Result<CachedStore> {
-    // `read_secret` returns the value wrapped in `Zeroizing`, so the
-    // base64-encoded cookie keys are wiped from heap after we parse.
-    match read_secret(entry, "the cookie encryption key")? {
-        Some(value) => {
-            let store = parse_keystore(&value, now)?;
-            // If we read the legacy single-key format, persist the JSON
-            // version so the next read takes the fast path.
-            let is_legacy = serde_json::from_str::<KeyStoreJson>(&value).is_err();
-            if is_legacy {
-                save_keystore_to_entry(entry, &store)?;
-            }
-            Ok(store)
-        }
+    match load_from_entry(entry, now)? {
+        Some(store) => Ok(store),
         None => {
             let key = generate_key()?;
             let mut keys = BTreeMap::new();
@@ -254,6 +283,7 @@ fn rotate_if_needed(store: &mut CachedStore) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
 fn cache_lookup(profile: &str) -> Option<(u8, [u8; 32])> {
     let guard = STORE_CACHE.lock().ok()?;
     let map = guard.as_ref()?;
@@ -269,6 +299,18 @@ fn cache_lookup_specific(profile: &str, id: u8) -> Option<[u8; 32]> {
     store.keys.get(&id).map(|k| **k)
 }
 
+/// Take the profile's store out of the cache if it holds its current key.
+/// `STORE_CACHE` is held only for the take.
+fn cache_take(profile: &str) -> Option<CachedStore> {
+    let mut guard = STORE_CACHE.lock().ok()?;
+    let map = guard.as_mut()?;
+    let store = map.get(profile)?;
+    if !store.keys.contains_key(&store.current.get()) {
+        return None;
+    }
+    map.remove(profile)
+}
+
 fn cache_replace(profile: &str, store: CachedStore) {
     if let Ok(mut guard) = STORE_CACHE.lock() {
         guard
@@ -280,9 +322,21 @@ fn cache_replace(profile: &str, store: CachedStore) {
 /// Wipe all in-memory key material. Call before `std::process::exit` or from
 /// a panic hook so keys do not linger in heap memory after the process is gone.
 pub fn cleanup_keys() {
-    let mut guard = match STORE_CACHE.lock() {
+    wipe_cache(&STORE_CACHE);
+}
+
+/// Drop every keystore in `cache`, unless its lock is held.
+///
+/// The panic hook calls this, and the panic may come from a thread that
+/// already holds the lock (inside `encrypt` or `decrypt`). Locking a std
+/// `Mutex` again on that thread may deadlock, so a held lock skips the wipe
+/// instead of waiting. A poisoned lock is not held: its holder panicked and
+/// released it while unwinding, so the keys are still wiped.
+fn wipe_cache(cache: &Mutex<Option<HashMap<String, CachedStore>>>) {
+    let mut guard = match cache.try_lock() {
         Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
     };
     // Dropping the HashMap drops every CachedStore, which drops every
     // Zeroizing<[u8; 32]>, which zeroes the bytes.
@@ -293,37 +347,58 @@ pub fn cleanup_keys() {
 ///
 /// Format: `[1 byte key_id][12 byte nonce][ciphertext + 16 byte tag]`.
 pub fn encrypt(profile: &str, json: &[u8]) -> Result<Vec<u8>> {
+    encrypt_with_loader(profile, json, load_or_init_store)
+}
+
+/// `encrypt`, with the keychain load passed in so tests can replace it.
+fn encrypt_with_loader(
+    profile: &str,
+    json: &[u8],
+    load: impl Fn(&str) -> Result<CachedStore>,
+) -> Result<Vec<u8>> {
     let keyring = KeyringStorage::new(profile)?;
 
     // Load (cache or keyring), rotate if stale, persist + cache the result.
     let (key_id, key_bytes) = {
-        let mut store = match cache_lookup(profile) {
-            Some(_) => {
-                // Take a mutable copy out of the cache (we may rotate). If the
-                // entry vanished between the lookup and the take, fall through
-                // to a fresh keyring load.
-                let mut guard = STORE_CACHE
-                    .lock()
-                    .map_err(|_| AwzarsError::Storage("Cookie keystore cache poisoned".into()))?;
-                let map = guard.get_or_insert_with(HashMap::new);
-                match map.remove(profile) {
-                    Some(s) => s,
-                    None => load_or_init_store(profile)?,
-                }
+        // Held until the store is back in the cache. The lock guards no
+        // data, so a poisoned one is still usable.
+        let _turn = KEYSTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Take the store out of the cache (we may rotate). Without one, read
+        // the keychain with STORE_CACHE unlocked, then check the cache again:
+        // a store that `decrypt` cached meanwhile wins over the one read here.
+        let store = match cache_take(profile) {
+            Some(s) => s,
+            None => {
+                let loaded = load(profile)?;
+                cache_take(profile).unwrap_or(loaded)
             }
-            None => load_or_init_store(profile)?,
         };
 
-        let rotated = rotate_if_needed(&mut store)?;
-        if rotated {
-            save_keystore(&keyring, &store)?;
+        // Rotate a copy. If rotating or saving fails, the store taken out
+        // above goes back into the cache unchanged: the next call does not
+        // read the keychain again, and a key that was never saved is never
+        // used.
+        let mut rotated_store = store.clone();
+        let result = rotate_if_needed(&mut rotated_store).and_then(|rotated| {
+            if rotated {
+                save_keystore(&keyring, &rotated_store)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = result {
+            cache_replace(profile, store);
+            return Err(e);
         }
+        let store = rotated_store;
 
-        let key = store.keys.get(&store.current.get()).ok_or_else(|| {
-            AwzarsError::Storage("Current cookie key missing from keystore".into())
-        })?;
+        let Some(bytes) = store.keys.get(&store.current.get()).map(|key| **key) else {
+            cache_replace(profile, store);
+            return Err(AwzarsError::Storage(
+                "Current cookie key missing from keystore".into(),
+            ));
+        };
         let id = store.current.get();
-        let bytes: [u8; 32] = **key;
         cache_replace(profile, store);
         (id, bytes)
     };
@@ -363,7 +438,7 @@ pub fn decrypt(profile: &str, data: &[u8]) -> Result<Vec<u8>> {
     let key_bytes = if let Some(k) = cache_lookup_specific(profile, key_id) {
         k
     } else {
-        let store = load_or_init_store(profile)?;
+        let store = load_store(profile)?;
         let key = store
             .keys
             .get(&key_id)
@@ -583,6 +658,74 @@ mod tests {
         assert!(store.keys.contains_key(&3));
     }
 
+    fn one_key_store() -> CachedStore {
+        let mut keys = BTreeMap::new();
+        keys.insert(1u8, Zeroizing::new([1u8; 32]));
+        let mut created_at = BTreeMap::new();
+        created_at.insert(1u8, now_unix_secs());
+        CachedStore {
+            current: nz(1),
+            keys,
+            created_at,
+        }
+    }
+
+    fn cache_with_one_store() -> Mutex<Option<HashMap<String, CachedStore>>> {
+        let mut map = HashMap::new();
+        map.insert("p".to_string(), one_key_store());
+        Mutex::new(Some(map))
+    }
+
+    #[test]
+    fn wipe_cache_drops_keys_when_unlocked() {
+        let cache = cache_with_one_store();
+        wipe_cache(&cache);
+        assert!(cache.lock().unwrap().is_none(), "keys must be wiped");
+    }
+
+    #[test]
+    fn wipe_cache_returns_while_lock_is_held() {
+        // A panic inside encrypt/decrypt runs the hook with the lock held.
+        // The wipe must return instead of waiting for the lock. It runs on a
+        // second thread with a time limit so a regression fails the test
+        // rather than hanging the suite.
+        let cache = cache_with_one_store();
+        let returned = std::thread::scope(|s| {
+            let guard = cache.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cache = &cache;
+            s.spawn(move || {
+                wipe_cache(cache);
+                let _ = tx.send(());
+            });
+            let returned = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            // Let a blocked wipe finish so the scope can end.
+            drop(guard);
+            returned
+        });
+        assert!(returned, "wipe_cache blocked on a held lock");
+        assert!(
+            cache.lock().unwrap().is_some(),
+            "a held lock skips the wipe"
+        );
+    }
+
+    #[test]
+    fn wipe_cache_drops_keys_when_poisoned() {
+        let cache = cache_with_one_store();
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = cache.lock().unwrap();
+                panic!("poison the cache lock");
+            })
+            .join()
+        });
+        assert!(cache.is_poisoned());
+        wipe_cache(&cache);
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.is_none(), "a poisoned lock must still be wiped");
+    }
+
     fn mock_entry() -> Entry {
         Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()))
     }
@@ -646,5 +789,223 @@ mod tests {
             let reloaded = load_or_init_from_entry(&entry, now).unwrap();
             assert_eq!(*reloaded.keys[&1], *original.keys[&1]);
         }
+    }
+
+    /// A one-key store whose key is past the rotation window, so the next
+    /// encrypt rotates it.
+    fn stale_store(current: u8) -> CachedStore {
+        let mut keys = BTreeMap::new();
+        keys.insert(current, Zeroizing::new([current; 32]));
+        let mut created_at = BTreeMap::new();
+        created_at.insert(current, now_unix_secs() - ROTATION_INTERVAL_SECS - 100);
+        CachedStore {
+            current: nz(current),
+            keys,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn encrypt_keeps_cached_keystore_when_rotation_fails() {
+        crate::storage::keyring::test_keychain::install();
+        let profile = "cookie-rotation-fails";
+        // Key id 255 can't rotate: the id space is exhausted.
+        cache_replace(profile, stale_store(255));
+
+        assert!(encrypt(profile, b"{}").is_err());
+
+        assert_eq!(
+            cache_lookup(profile),
+            Some((255, [255u8; 32])),
+            "a failed rotation must leave the keystore in the cache"
+        );
+    }
+
+    #[test]
+    fn encrypt_keeps_saved_keystore_when_saving_rotation_fails() {
+        crate::storage::keyring::test_keychain::install();
+        let profile = "cookie-rotation-save-fails";
+        let entry = KeyringStorage::new(profile)
+            .unwrap()
+            .entry_for_field("cookie_key")
+            .unwrap();
+        save_keystore_to_entry(&entry, &stale_store(1)).unwrap();
+        let saved = entry.get_password().unwrap();
+        cache_replace(profile, stale_store(1));
+
+        crate::storage::keyring::test_keychain::fail_writes(true);
+        let result = encrypt(profile, b"{}");
+        crate::storage::keyring::test_keychain::fail_writes(false);
+        assert!(result.is_err());
+
+        assert_eq!(entry.get_password().unwrap(), saved);
+        // The cache keeps the saved key 1, not the unsaved rotated key 2.
+        assert_eq!(cache_lookup(profile), Some((1, [1u8; 32])));
+    }
+
+    #[test]
+    fn encrypt_keeps_cached_keystore_when_current_key_is_missing() {
+        crate::storage::keyring::test_keychain::install();
+        let profile = "cookie-current-key-missing";
+        // The saved keystore names current id 1 but only holds key 2, so
+        // encrypt loads it and then fails.
+        let mut keys = BTreeMap::new();
+        keys.insert(2u8, Zeroizing::new([2u8; 32]));
+        let broken = CachedStore {
+            current: nz(1),
+            keys,
+            created_at: BTreeMap::new(),
+        };
+        let entry = KeyringStorage::new(profile)
+            .unwrap()
+            .entry_for_field("cookie_key")
+            .unwrap();
+        save_keystore_to_entry(&entry, &broken).unwrap();
+
+        assert!(encrypt(profile, b"{}").is_err());
+
+        // Key 2 still decrypts from the cache, without another keychain read.
+        assert_eq!(
+            cache_lookup_specific(profile, 2),
+            Some([2u8; 32]),
+            "the loaded keystore must be cached"
+        );
+    }
+
+    /// A one-key store with key `[id; 32]`, too new to rotate.
+    fn fresh_store(id: u8) -> CachedStore {
+        let mut keys = BTreeMap::new();
+        keys.insert(id, Zeroizing::new([id; 32]));
+        let mut created_at = BTreeMap::new();
+        created_at.insert(id, now_unix_secs());
+        CachedStore {
+            current: nz(id),
+            keys,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn encrypt_loads_without_the_cache_lock_and_keeps_a_store_cached_meanwhile() {
+        crate::storage::keyring::test_keychain::install();
+        let profile = "cookie-load-unlocked";
+        let cache_was_locked = std::cell::Cell::new(None);
+
+        let data = encrypt_with_loader(profile, b"{}", |_| {
+            // Stands in for a decrypt that caches the store while this
+            // thread reads the keychain. That needs STORE_CACHE unlocked.
+            match STORE_CACHE.try_lock() {
+                Ok(mut guard) => {
+                    guard
+                        .get_or_insert_with(HashMap::new)
+                        .insert(profile.to_string(), fresh_store(7));
+                    cache_was_locked.set(Some(false));
+                }
+                Err(_) => cache_was_locked.set(Some(true)),
+            }
+            Ok(fresh_store(1))
+        })
+        .unwrap();
+
+        assert_eq!(
+            cache_was_locked.get(),
+            Some(false),
+            "STORE_CACHE must not be held while the keychain is read"
+        );
+        assert_eq!(data[0], 7, "the store cached meanwhile must be used");
+        assert_eq!(cache_lookup(profile), Some((7, [7u8; 32])));
+    }
+
+    #[test]
+    fn concurrent_encrypts_read_the_keychain_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        const PROFILE: &str = "cookie-concurrent-encrypts";
+        // Detached threads and bounded waits: a regression that never reads
+        // the keychain, or that blocks, fails the test instead of hanging it.
+        const WAIT: Duration = Duration::from_secs(10);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (reading_tx, reading_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let first_loads = Arc::clone(&loads);
+        let first_done = done_tx.clone();
+        std::thread::spawn(move || {
+            let result = encrypt_with_loader(PROFILE, b"{}", |_| {
+                first_loads.fetch_add(1, Ordering::SeqCst);
+                let _ = reading_tx.send(());
+                // A slow keychain read, such as one waiting on a prompt.
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(fresh_store(1))
+            });
+            let _ = first_done.send(result);
+        });
+        reading_rx
+            .recv_timeout(WAIT)
+            .expect("the first encrypt never read the keychain");
+
+        let second_loads = Arc::clone(&loads);
+        std::thread::spawn(move || {
+            let result = encrypt_with_loader(PROFILE, b"{}", |_| {
+                second_loads.fetch_add(1, Ordering::SeqCst);
+                Ok(fresh_store(2))
+            });
+            let _ = done_tx.send(result);
+        });
+
+        for _ in 0..2 {
+            let data = done_rx
+                .recv_timeout(WAIT)
+                .expect("an encrypt did not finish")
+                .unwrap();
+            assert_eq!(data[0], 1, "both encrypts must use the first store");
+        }
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "the second encrypt must use the first one's store"
+        );
+    }
+
+    #[test]
+    fn decrypt_without_keystore_does_not_create_one() {
+        crate::storage::keyring::test_keychain::install();
+        let profile = "cookie-decrypt-no-keystore";
+        let data = encrypt_with_key(1, &[7u8; 32], b"{}");
+
+        assert!(decrypt(profile, &data).is_err());
+
+        let entry = KeyringStorage::new(profile)
+            .unwrap()
+            .entry_for_field("cookie_key")
+            .unwrap();
+        assert!(
+            matches!(entry.get_password(), Err(keyring::Error::NoEntry)),
+            "a read must not create a cookie key"
+        );
+    }
+
+    #[test]
+    fn encrypt_creates_keystore_and_decrypt_reads_it() {
+        crate::storage::keyring::test_keychain::install();
+        let profile = "cookie-encrypt-creates-keystore";
+
+        let data = encrypt(profile, b"{\"v\":1}").unwrap();
+        let entry = KeyringStorage::new(profile)
+            .unwrap()
+            .entry_for_field("cookie_key")
+            .unwrap();
+        assert!(entry.get_password().is_ok(), "encrypt must create the key");
+
+        // Read through the keychain, not the per-process cache.
+        STORE_CACHE
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .remove(profile);
+        assert_eq!(decrypt(profile, &data).unwrap(), b"{\"v\":1}");
     }
 }

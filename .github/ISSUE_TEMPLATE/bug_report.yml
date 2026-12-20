@@ -1,11 +1,11 @@
 name: Bug report
 description: Something in awzars doesn't work as documented or expected.
-labels: [bug]
+labels: [bug, needs-triage]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Don't report security vulnerabilities here; contact a maintainer privately.
+        Thanks for reporting a bug. Don't report security vulnerabilities here; report them through [private vulnerability reporting](https://github.com/moyataka/awzars/security/advisories/new) (see SECURITY.md).
 
         > [!IMPORTANT]
         > This issue is public. Leave out account IDs, tenant and app IDs, role ARNs, profile names, emails, hostnames, and any token or SAML text. To add a log, run the command again with `-v` and redact the same details.
@@ -14,7 +14,7 @@ body:
     attributes:
       label: awzars version
       description: Output of `awzars --version`.
-      placeholder: awzars 1.0.5
+      placeholder: awzars 1.0.6
     validations:
       required: true
   - type: dropdown
@@ -38,6 +38,43 @@ body:
         - Other
     validations:
       required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of awzars where the bug shows up.
+      options:
+        - CLI
+        - Login / browser
+        - credential-process
+        - Password lock / unlock
+        - TUI
+        - Configuration
+        - Keychain storage
+        - Build / install
+        - Docs
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Regression?
+      description: Did this work in an earlier version?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: last_good_version
+    attributes:
+      label: Last version that worked (optional)
+      description: If this is a regression, the newest version where it still worked.
+      placeholder: awzars 1.0.4
+    validations:
+      required: false
   - type: textarea
     id: command
     attributes:
@@ -75,5 +112,5 @@ body:
       options:
         - label: I removed account IDs, tenant IDs, tokens and other personal data.
           required: true
-        - label: This is not a security vulnerability (those must be reported privately to a maintainer, not in a public issue).
+        - label: This is not a security vulnerability (report those privately, see SECURITY.md).
           required: true

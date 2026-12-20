@@ -3,6 +3,7 @@
 use awzars::cli::{Args, Command};
 use awzars::error::AwzarsError;
 use clap::Parser;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -51,7 +52,15 @@ async fn run(args: Args) -> awzars::error::Result<()> {
             awzars::cli::commands::credential_process::execute(&args).await
         }
         Command::ClearCache { yes } => {
+            awzars::config::Config::load()?.get_profile(&args.profile)?;
             if !*yes {
+                if !std::io::stdin().is_terminal() {
+                    return Err(AwzarsError::Dialog(
+                        "can't ask for confirmation because stdin is not a terminal; \
+                         pass --yes to clear without asking"
+                            .into(),
+                    ));
+                }
                 let prompt = format!(
                     "Clear cached credentials for profile '{}'? Next AWS call will sign in again (silently if the browser session is remembered).",
                     args.profile
@@ -158,7 +167,8 @@ fn error_to_exit_code(e: &AwzarsError) -> u8 {
         AwzarsError::Dialog(_) => 6,
         AwzarsError::Io(_) => 1,
         AwzarsError::Json(_) => 1,
-        AwzarsError::Toml(_) => 1,
+        // Only config.toml is read or written as TOML, so this is a config error.
+        AwzarsError::Toml(_) => 2,
         AwzarsError::Http(_) => 4,
         AwzarsError::LockedProfile { .. } => 7,
         AwzarsError::AiContextBlocked { .. } => 8,

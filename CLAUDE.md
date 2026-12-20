@@ -110,7 +110,7 @@ src/
 │   │   ├── saml.rs              # SAML assertion parsing, validation, role extraction
 │   │   └── protocol.rs          # Pure SAML-build/extract/AWS-redirect helpers (no chromium dep)
 │   ├── aws/
-│   │   ├── arn.rs               # IAM ARN parsing (role / SAML provider; aws, aws-cn, aws-us-gov partitions)
+│   │   ├── arn.rs               # IAM ARN parsing (role / SAML provider); only the `aws` partition is supported
 │   │   └── sts.rs               # STS AssumeRoleWithSAML
 │   ├── credentials/
 │   │   ├── pipeline.rs          # try_load_credentials: cache → keyring fallback (single source of truth)
@@ -263,13 +263,13 @@ Schema additions on `Profile` (all `Option<_>`, omitted when unset): `lock_verif
 - SAML client-side validation: issuer (URL-normalized), audience, Recipient, time window (30s skew), inverted-time-window rejection. **No XML-DSIG verification client-side** — integrity is delegated to TLS-to-Azure plus AWS STS re-verification in `AssumeRoleWithSAML`.
 - Error messages redacted to avoid leaking tenant IDs, issuer URLs, or Recipient values
 - Safe Rust except for small, `SAFETY`-commented macOS FFI calls in `auth/lock.rs` (`proc_pidinfo`, `sysctlbyname`)
-- CI (`.github/workflows/ci.yml`) runs on push/PR to `dev`/`main` and weekly: `cargo fmt --check` on Linux, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` on Linux and macOS; `cargo deny check`; and a static musl build via cargo-zigbuild. Windows is not built in CI yet. Release artifacts are built by `.github/workflows/release.yml` from `v*` tags (see Releasing).
+- CI (`.github/workflows/ci.yml`) runs on push/PR to `dev`/`main` and weekly: `cargo fmt --check` on Linux, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` on Linux and macOS; `cargo deny check`; a static musl build via cargo-zigbuild; and, on pull requests only, the `.pre-commit-config.yaml` hooks on the files the PR changes. Windows is not built in CI yet. Release artifacts are built by `.github/workflows/release.yml` from `v*` tags (see Releasing).
 
 ## Configuration
 
 Stored in `<config-dir>/config.toml`. `<config-dir>` is `$XDG_CONFIG_HOME/awzars` (or `~/.config/awzars`) on Linux and `~/Library/Application Support/com.awzars.awzars` on macOS (on Windows, which is not supported yet, `ProjectDirs` would give `%APPDATA%\awzars\awzars\config`). An absolute `--config-dir` overrides `AWZARS_CONFIG_DIR`, which overrides these defaults. Top-level field `aws_config_path` (optional string) overrides `AWS_CONFIG_FILE`, which overrides the default `~/.aws/config` path used by the TUI and deletion orphan scan. In both, a leading `~/` is expanded to the home directory, and a relative path resolves against the current working directory. Chromium persistent sessions (from `--remember-me`) are stored in `<config-dir>/chromium/<profile>/`.
 
-**AWS region for STS**: the per-profile `region` field is the region used for the `AssumeRoleWithSAML` call. Resolution precedence (`auth::aws::sts::build_region_provider`): profile `region` → AWS default chain (`AWS_REGION` / `AWS_DEFAULT_REGION`, `~/.aws/config`, IMDS) → `us-east-1` fallback. So a region set only in `<config-dir>/config.toml` is honored (it was previously parsed/stored but ignored by STS), and the call never fails purely for lack of a configured region. The profile `region` takes precedence over the `AWS_REGION` env var because it is an explicit awzars-profile setting; blank/whitespace values are treated as unset.
+**AWS region for STS**: the per-profile `region` field is the region used for the `AssumeRoleWithSAML` call. Resolution precedence (`auth::aws::sts::build_region_provider`): profile `region` → AWS default chain (`AWS_REGION` / `AWS_DEFAULT_REGION`, `~/.aws/config`, IMDS with a 500 ms limit) → `us-east-1` fallback. So a region set only in `<config-dir>/config.toml` is honored (it was previously parsed/stored but ignored by STS), and the call never fails purely for lack of a configured region. The profile `region` takes precedence over the `AWS_REGION` env var because it is an explicit awzars-profile setting; blank/whitespace values are treated as unset.
 
 ## Cookie Store (Remote → Local Session Transfer)
 

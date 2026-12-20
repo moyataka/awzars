@@ -506,6 +506,28 @@ fn persistence_after_pick(
     }
 }
 
+/// Whether a person can answer the remember-me prompt: stdin and stderr are
+/// terminals (the prompt draws on stderr) and this is not a
+/// `--credential-process` call.
+fn remember_me_can_prompt(credential_process: bool, stdin_tty: bool, stderr_tty: bool) -> bool {
+    !credential_process && stdin_tty && stderr_tty
+}
+
+/// `remember_me` for a login: `--remember-me`, then the profile's stored
+/// value. `None` means ask the user. When nobody can be asked, the session is
+/// not remembered and nothing is saved.
+fn resolve_remember_me(flag: bool, stored: Option<bool>, can_prompt: bool) -> Option<bool> {
+    if flag {
+        Some(true)
+    } else if stored.is_some() {
+        stored
+    } else if can_prompt {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// Write fresh credentials to both the in-process cache and the OS
 /// keyring so subsequent calls (and subsequent processes) skip the
 /// browser flow. `identity` is the fingerprint of the identity the
@@ -555,7 +577,15 @@ pub async fn execute(args: &Args) -> Result<()> {
         return output_credentials(&creds, &login_args, args.quiet);
     }
 
-    // Build Azure configuration (allow CLI overrides)
+    // Build Azure configuration (allow CLI overrides). `--azure-app` is
+    // already checked by clap; a stored value is checked here, before any
+    // prompt or browser.
+    if login_args.azure_app.is_none() {
+        profile.validate_app_id_uri(&args.profile)?;
+    }
+    if login_args.role_arn.is_none() {
+        profile.validate_role_arn(&args.profile)?;
+    }
     let tenant_id = login_args
         .azure_tenant
         .as_ref()
@@ -565,11 +595,18 @@ pub async fn execute(args: &Args) -> Result<()> {
         .as_ref()
         .unwrap_or(&profile.azure.app_id_uri);
 
-    // Resolve remember_me: CLI flag > profile config > prompt. The prompt runs
-    // before the refresh lock is taken so it never blocks other refreshes.
-    let remember_me = if login_args.remember_me {
-        true
-    } else if let Some(rm) = profile.remember_me {
+    // Resolve remember_me: CLI flag > profile config > prompt (only when a
+    // person can answer it). The prompt runs before the refresh lock is
+    // taken so it never blocks other refreshes.
+    let remember_me = if let Some(rm) = resolve_remember_me(
+        login_args.remember_me,
+        profile.remember_me,
+        remember_me_can_prompt(
+            login_args.credential_process,
+            std::io::stdin().is_terminal(),
+            std::io::stderr().is_terminal(),
+        ),
+    ) {
         rm
     } else {
         let answer = Confirm::new()
@@ -600,7 +637,7 @@ pub async fn execute(args: &Args) -> Result<()> {
         region: profile.region.clone(),
         session_duration: login_args.resolved_session_duration(&profile.azure),
         headless: login_args.headless,
-        no_sandbox: login_args.no_sandbox,
+        no_sandbox: login_args.resolved_no_sandbox(profile),
         remember_me,
         allow_insecure_remote_chrome: login_args.allow_insecure_remote_chrome,
     };
@@ -951,6 +988,139 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stdout).contains("\"Version\""));
     }
 
+    #[tokio::test]
+    async fn invalid_stored_app_id_uri_is_checked_unless_overridden() {
+        use clap::Parser;
+        if let Ok(directory) = std::env::var("AWZARS_LOGIN_APP_ID_URI_DIRECTORY") {
+            config::set_config_dir_override(&directory).unwrap();
+            let mut profile = crate::config::Profile::new(crate::config::AzureConfig::new(
+                "11111111-2222-3333-4444-aaaaaaaaaaaa",
+                "http://example.com/saml",
+            ));
+            profile.lock_ai_markers = Some(vec![]);
+            profile.remember_me = Some(false);
+            let mut config = Config::default();
+            config.set_profile("default", profile);
+            config.save().unwrap();
+            let mut arguments = vec!["awzars", "login"];
+            let overridden = std::env::var("AWZARS_LOGIN_APP_ID_URI_OVERRIDE").is_ok();
+            if overridden {
+                arguments.extend(["--azure-app", "https://signin.aws.amazon.com/saml"]);
+            }
+            let error = execute(&Args::try_parse_from(arguments).unwrap())
+                .await
+                .unwrap_err();
+            // With the override, sign-in goes on to the browser, which
+            // refuses the `ws://` remote URL.
+            match (&error, overridden) {
+                (AwzarsError::Config(message), false) => {
+                    assert!(message.contains("app_id_uri"), "{message}")
+                }
+                (AwzarsError::Browser(_), true) => {}
+                _ => panic!("unexpected error (override: {overridden}): {error:?}"),
+            }
+            return;
+        }
+        // The child runs `execute`. A `ws://` remote URL without
+        // `--allow-insecure-remote-chrome` is refused before connecting, so
+        // no case can open Chrome.
+        for overridden in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "cli::commands::login::tests::invalid_stored_app_id_uri_is_checked_unless_overridden",
+                    "--nocapture",
+                ])
+                .env("AWZARS_LOGIN_APP_ID_URI_DIRECTORY", directory.path())
+                .env("CHROME_REMOTE_URL", "ws://127.0.0.1:9/devtools/browser/test")
+                .env_remove("AWZARS_AZURE_TENANT_ID")
+                .env_remove("AWZARS_AZURE_APP_ID_URI");
+            if overridden {
+                command.env("AWZARS_LOGIN_APP_ID_URI_OVERRIDE", "1");
+            } else {
+                command.env_remove("AWZARS_LOGIN_APP_ID_URI_OVERRIDE");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "override: {overridden}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_role_arn_outside_the_aws_partition_is_checked_unless_overridden() {
+        use clap::Parser;
+        if let Ok(directory) = std::env::var("AWZARS_LOGIN_ROLE_ARN_DIRECTORY") {
+            config::set_config_dir_override(&directory).unwrap();
+            let mut profile = crate::config::Profile::new(crate::config::AzureConfig::new(
+                "11111111-2222-3333-4444-aaaaaaaaaaaa",
+                "https://signin.aws.amazon.com/saml",
+            ));
+            profile.role_arn = Some("arn:aws-cn:iam::123456789012:role/Example".to_string());
+            profile.lock_ai_markers = Some(vec![]);
+            profile.remember_me = Some(false);
+            let mut config = Config::default();
+            config.set_profile("default", profile);
+            config.save().unwrap();
+            let mut arguments = vec!["awzars", "login"];
+            let overridden = std::env::var("AWZARS_LOGIN_ROLE_ARN_OVERRIDE").is_ok();
+            if overridden {
+                arguments.extend(["--role-arn", "arn:aws:iam::123456789012:role/Example"]);
+            }
+            let error = execute(&Args::try_parse_from(arguments).unwrap())
+                .await
+                .unwrap_err();
+            // With the override, sign-in goes on to the browser, which
+            // refuses the `ws://` remote URL.
+            match (&error, overridden) {
+                (AwzarsError::Config(message), false) => {
+                    assert!(message.contains("role_arn"), "{message}");
+                    assert!(message.contains("only the `aws` partition"), "{message}");
+                }
+                (AwzarsError::Browser(_), true) => {}
+                _ => panic!("unexpected error (override: {overridden}): {error:?}"),
+            }
+            return;
+        }
+        // The child runs `execute`. A `ws://` remote URL without
+        // `--allow-insecure-remote-chrome` is refused before connecting, so
+        // no case can open Chrome.
+        for overridden in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            // Re-runs this test binary itself, not an external program.
+            let test_binary = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
+            let mut command = std::process::Command::new(test_binary);
+            command
+                .args([
+                    "--exact",
+                    "cli::commands::login::tests::stored_role_arn_outside_the_aws_partition_is_checked_unless_overridden",
+                    "--nocapture",
+                ])
+                .env("AWZARS_LOGIN_ROLE_ARN_DIRECTORY", directory.path())
+                .env("CHROME_REMOTE_URL", "ws://127.0.0.1:9/devtools/browser/test")
+                .env_remove("AWZARS_AZURE_TENANT_ID")
+                .env_remove("AWZARS_AZURE_APP_ID_URI");
+            if overridden {
+                command.env("AWZARS_LOGIN_ROLE_ARN_OVERRIDE", "1");
+            } else {
+                command.env_remove("AWZARS_LOGIN_ROLE_ARN_OVERRIDE");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "override: {overridden}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     fn login_arguments() -> LoginArgs {
         LoginArgs {
             azure_tenant: None,
@@ -1229,6 +1399,95 @@ mod tests {
             message.contains("awzars configure --profile work"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn remember_me_prompt_needs_both_terminals_and_no_credential_process() {
+        assert!(remember_me_can_prompt(false, true, true));
+        assert!(!remember_me_can_prompt(true, true, true));
+        assert!(!remember_me_can_prompt(false, false, true));
+        assert!(!remember_me_can_prompt(false, true, false));
+    }
+
+    #[test]
+    fn remember_me_is_asked_only_when_unset_and_someone_can_answer() {
+        for can_prompt in [false, true] {
+            assert_eq!(resolve_remember_me(true, None, can_prompt), Some(true));
+            assert_eq!(
+                resolve_remember_me(true, Some(false), can_prompt),
+                Some(true)
+            );
+            for stored in [false, true] {
+                assert_eq!(
+                    resolve_remember_me(false, Some(stored), can_prompt),
+                    Some(stored)
+                );
+            }
+        }
+        assert_eq!(resolve_remember_me(false, None, true), None);
+        assert_eq!(resolve_remember_me(false, None, false), Some(false));
+    }
+
+    #[tokio::test]
+    async fn login_without_a_terminal_skips_remember_me_prompt() {
+        use clap::Parser;
+        if let Ok(directory) = std::env::var("AWZARS_LOGIN_REMEMBER_ME_DIRECTORY") {
+            config::set_config_dir_override(&directory).unwrap();
+            let mut profile = crate::config::Profile::new(crate::config::AzureConfig::new(
+                "11111111-2222-3333-4444-aaaaaaaaaaaa",
+                "https://signin.aws.amazon.com/saml",
+            ));
+            profile.lock_ai_markers = Some(vec![]);
+            let mut config = Config::default();
+            config.set_profile("default", profile);
+            config.save().unwrap();
+            let mut arguments = vec!["awzars", "login"];
+            if std::env::var("AWZARS_LOGIN_REMEMBER_ME_CREDENTIAL_PROCESS").is_ok() {
+                arguments.push("--credential-process");
+            }
+            let error = execute(&Args::try_parse_from(arguments).unwrap())
+                .await
+                .unwrap_err();
+            // Without a prompt, sign-in goes on to the browser, which
+            // refuses the `ws://` remote URL.
+            assert!(
+                matches!(error, AwzarsError::Browser(_)),
+                "unexpected error: {error:?}"
+            );
+            let saved = Config::load().unwrap();
+            assert_eq!(saved.get_profile("default").unwrap().remember_me, None);
+            return;
+        }
+        // The child runs `execute` with no terminal: stdin is closed and
+        // stdout and stderr are captured. A `ws://` remote URL without
+        // `--allow-insecure-remote-chrome` is refused before connecting, so
+        // no case can open Chrome.
+        for credential_process in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "cli::commands::login::tests::login_without_a_terminal_skips_remember_me_prompt",
+                    "--nocapture",
+                ])
+                .env("AWZARS_LOGIN_REMEMBER_ME_DIRECTORY", directory.path())
+                .env("CHROME_REMOTE_URL", "ws://127.0.0.1:9/devtools/browser/test")
+                .env_remove("AWZARS_AZURE_TENANT_ID")
+                .env_remove("AWZARS_AZURE_APP_ID_URI");
+            if credential_process {
+                command.env("AWZARS_LOGIN_REMEMBER_ME_CREDENTIAL_PROCESS", "1");
+            } else {
+                command.env_remove("AWZARS_LOGIN_REMEMBER_ME_CREDENTIAL_PROCESS");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "credential_process: {credential_process}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

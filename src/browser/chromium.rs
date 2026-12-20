@@ -161,13 +161,14 @@ fn decode_cookie_store(
 /// Decide whether a cookie-injection failure stops the sign-in.
 ///
 /// Headless sign-in cannot succeed without the cookies, so it fails now
-/// instead of waiting for the timeout. A visible browser carries on.
+/// instead of waiting for the timeout. A visible browser carries on and
+/// warns, so a problem such as a leftover plaintext `cookies.json` is seen.
 fn cookie_injection_outcome(injected: Result<bool>, headless: bool) -> Result<()> {
     match injected {
         Ok(_) => Ok(()),
         Err(e) if headless => Err(e),
         Err(e) => {
-            tracing::debug!("Cookie injection skipped: {}", e);
+            tracing::warn!("Saved browser session not used: {}", e);
             Ok(())
         }
     }
@@ -473,13 +474,32 @@ impl AzureLoginBrowser {
     /// Gracefully close the browser process (or CDP session for remote Chrome).
     ///
     /// Must be called before `AzureLoginBrowser` is dropped to suppress
-    /// chromiumoxide's "Browser was not closed manually" WARN. Takes the
+    /// chromiumoxide's "Browser was not closed manually" WARN: for a local
+    /// Chrome it waits up to 3 s for the process to exit. Takes the
     /// `Browser` out of the `Option` so it cannot be used after shutdown.
     pub async fn shutdown(&mut self) {
-        if let Some(mut browser) = self.browser.take() {
+        let Some(mut browser) = self.browser.take() else {
+            return;
+        };
+        if self.is_remote {
             if let Err(e) = browser.close().await {
                 tracing::debug!("Browser close returned error (expected for remote): {}", e);
             }
+            return;
+        }
+        // `close()` only sends the CDP `Browser.close` command. Wait for the
+        // local Chrome process to exit as well, so the `Browser` drop finds it
+        // gone instead of warning and killing it (#175). Kill it if it has not
+        // exited in time.
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            browser.close().await.map_err(|_| ())?;
+            browser.wait().await.map_err(|_| ())?;
+            Ok::<_, ()>(())
+        })
+        .await;
+        if !matches!(closed, Ok(Ok(()))) {
+            tracing::debug!("Chrome did not exit within 3 s of Browser.close; killing it");
+            let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
         }
     }
 
@@ -824,6 +844,52 @@ fn find_chrome_executable() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    /// Live regression test for #175: `shutdown` must let a local Chrome exit
+    /// before the `Browser` is dropped, so chromiumoxide does not log
+    /// "Browser was not closed manually". Needs a local Chrome, so it is
+    /// ignored by default: `cargo test shutdown_waits -- --ignored`.
+    #[tokio::test]
+    #[ignore = "launches a local Chrome"]
+    async fn shutdown_waits_for_local_chrome_to_exit() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        if std::env::var_os("CHROME_REMOTE_URL").is_some() {
+            return;
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut browser = AzureLoginBrowser::new(true, false, false, "shutdown-live-test", false)
+            .await
+            .expect("launch a local Chrome");
+        browser.shutdown().await;
+        drop(browser);
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("Browser was not closed manually"),
+            "chromiumoxide still warned:\n{logs}"
+        );
+    }
+
     #[test]
     fn test_validate_ws_url_accepts_wss() {
         assert!(validate_ws_url("wss://host:9222/devtools/browser/abc", false).is_ok());
@@ -1025,9 +1091,8 @@ mod tests {
 
     #[test]
     fn undecryptable_cookie_store_fails_fast_only_when_headless() {
-        // In-memory keyring: the cookie keystore is created fresh, so a store
-        // written under another key cannot be decrypted.
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        // The test keychain starts empty: the cookie keystore is created
+        // fresh, so a store written under another key cannot be decrypted.
         let profile = "cookie-store-errors-test";
         let mut contents = vec![0u8; 64];
         contents[0] = 1; // key id 1
@@ -1060,6 +1125,50 @@ mod tests {
             other => panic!("expected the injection error, got {:?}", other),
         }
         assert!(cookie_injection_outcome(failure(), false).is_ok());
+    }
+
+    #[test]
+    fn headed_sign_in_warns_about_leftover_plaintext_cookies() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("cookies.json");
+        std::fs::write(&legacy, b"[]").unwrap();
+        let refused = refuse_if_legacy_cookies_present_at(&legacy).map(|_| true);
+
+        // Only warnings and errors are captured, as with the default filter.
+        let captured = Captured(Arc::new(Mutex::new(Vec::new())));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let outcome = tracing::subscriber::with_default(subscriber, || {
+            cookie_injection_outcome(refused, false)
+        });
+
+        assert!(outcome.is_ok(), "a visible browser still carries on");
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("WARN"), "logged: {:?}", logged);
+        assert!(
+            logged.contains("Legacy plaintext cookie file detected"),
+            "logged: {:?}",
+            logged
+        );
     }
 
     #[test]

@@ -356,10 +356,7 @@ impl ProfileForm {
                 return true;
             }
         }
-        if self.toggles != self.original_toggles {
-            return true;
-        }
-        false
+        self.toggles != self.original_toggles
     }
 
     /// Convert form to (name, Profile). Returns Err with validation errors if invalid.

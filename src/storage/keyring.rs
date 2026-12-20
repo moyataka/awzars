@@ -94,11 +94,7 @@ impl KeyringStorage {
             "cookie_key",
         ];
 
-        for key in keys {
-            if let Ok(entry) = self.entry_for_field(key) {
-                let _ = entry.delete_credential();
-            }
-        }
+        self.delete_fields(&keys)?;
 
         tracing::info!(
             "Credentials deleted from keychain for profile: {}",
@@ -122,37 +118,66 @@ impl KeyringStorage {
             "expiration",
         ];
 
+        self.delete_fields(&keys)
+    }
+
+    /// Delete the entry of every field in `keys`. An entry that does not
+    /// exist counts as deleted. Every field is tried even after one fails;
+    /// the error then names each entry that could not be removed.
+    fn delete_fields(&self, keys: &[&str]) -> Result<()> {
+        let mut failures = Vec::new();
         for key in keys {
-            if let Ok(entry) = self.entry_for_field(key) {
-                let _ = entry.delete_credential();
+            let failure = match self.entry_for_field(key) {
+                Ok(entry) => match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => None,
+                    Err(e) => Some(e.to_string()),
+                },
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(reason) = failure {
+                failures.push(format!("{}:{} ({})", self.profile, key, reason));
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let items = if failures.len() == 1 { "item" } else { "items" };
+        Err(AwzarsError::Keyring(format!(
+            "{} keychain {} could not be removed (service '{}'): {}",
+            failures.len(),
+            items,
+            self.service_name,
+            failures.join(", ")
+        )))
     }
 
     /// Create a keyring entry for a key
     pub fn entry_for_field(&self, key: &str) -> Result<Entry> {
         let username = format!("{}:{}", self.profile, key);
+        // Unit tests never build an OS keychain entry, whatever their order.
         #[cfg(test)]
-        if let Some(entry) = test_keychain::entry(&self.service_name, &username) {
-            return Ok(entry);
+        {
+            Ok(test_keychain::entry(&self.service_name, &username))
         }
-        Entry::new(&self.service_name, &username)
-            .map_err(|e| AwzarsError::Keyring(format!("Failed to create keyring entry: {}", e)))
+        #[cfg(not(test))]
+        {
+            Entry::new(&self.service_name, &username)
+                .map_err(|e| AwzarsError::Keyring(format!("Failed to create keyring entry: {}", e)))
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test_keychain {
-    //! An in-memory keychain for the current test thread. Once `install`ed,
-    //! `KeyringStorage` uses it instead of the OS keychain. Unlike
-    //! `keyring::mock`, entries for the same service and user share their
-    //! secret, so a value stored through one entry reads back through
-    //! another.
+    //! An in-memory keychain for the current test thread. In test builds
+    //! `KeyringStorage` always uses it instead of the OS keychain; `install`
+    //! empties it. Unlike `keyring::mock`, entries for the same service and
+    //! user share their secret, so a value stored through one entry reads
+    //! back through another.
 
     use keyring::credential::CredentialApi;
     use keyring::Entry;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -160,30 +185,41 @@ pub(crate) mod test_keychain {
 
     thread_local! {
         static ITEMS: RefCell<Option<HashMap<String, Slot>>> = const { RefCell::new(None) };
+        static FAIL_WRITES: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Route this thread's `KeyringStorage` entries to a fresh, empty store.
     pub(crate) fn install() {
         ITEMS.with(|items| *items.borrow_mut() = Some(HashMap::new()));
+        FAIL_WRITES.with(|fail| fail.set(false));
     }
 
-    /// The entry for `service`/`user` in this thread's store, if installed.
-    pub(super) fn entry(service: &str, user: &str) -> Option<Entry> {
+    /// Make every write on this thread fail (`true`) or succeed again.
+    pub(crate) fn fail_writes(on: bool) {
+        FAIL_WRITES.with(|fail| fail.set(on));
+    }
+
+    /// The entry for `service`/`user` in this thread's store, created empty
+    /// on first use.
+    pub(super) fn entry(service: &str, user: &str) -> Entry {
         ITEMS.with(|items| {
             let mut items = items.borrow_mut();
             let slot = items
-                .as_mut()?
+                .get_or_insert_with(HashMap::new)
                 .entry(format!("{service}\0{user}"))
                 .or_default()
                 .clone();
-            Some(Entry::new_with_credential(Box::new(SharedCredential(slot))))
+            Entry::new_with_credential(Box::new(SharedCredential(slot)))
         })
     }
 
-    struct SharedCredential(Slot);
+    pub(super) struct SharedCredential(Slot);
 
     impl CredentialApi for SharedCredential {
         fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            if FAIL_WRITES.with(Cell::get) {
+                return Err(keyring::Error::PlatformFailure("write refused".into()));
+            }
             *self.0.lock().unwrap() = Some(secret.to_vec());
             Ok(())
         }
@@ -197,6 +233,9 @@ pub(crate) mod test_keychain {
         }
 
         fn delete_credential(&self) -> keyring::Result<()> {
+            if FAIL_DELETES.with(|fail| fail.get()) {
+                return Err(keyring::Error::NoStorageAccess("keychain locked".into()));
+            }
             self.0
                 .lock()
                 .unwrap()
@@ -208,6 +247,15 @@ pub(crate) mod test_keychain {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+    }
+
+    thread_local! {
+        static FAIL_DELETES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make every delete on this test thread fail (`true`) or work again.
+    pub(crate) fn fail_deletes(on: bool) {
+        FAIL_DELETES.with(|fail| fail.set(on));
     }
 }
 
@@ -381,6 +429,96 @@ mod tests {
             .unwrap()
             .expect("credentials for the identity they were issued for");
         assert_eq!(stored.access_key_id, "stored-key");
+    }
+
+    #[test]
+    fn unit_tests_never_build_an_os_keychain_entry() {
+        // A new thread has run no keyring code yet and nothing has called
+        // `install`, as when this test runs on its own.
+        std::thread::spawn(|| {
+            let storage = KeyringStorage::new("os_keychain_guard").unwrap();
+            for field in ["credentials", "cookie_key"] {
+                let entry = storage.entry_for_field(field).unwrap();
+                assert!(
+                    entry
+                        .get_credential()
+                        .downcast_ref::<test_keychain::SharedCredential>()
+                        .is_some(),
+                    "the {field} entry is not in the test keychain"
+                );
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    const ALL_FIELDS: [&str; 6] = [
+        "credentials",
+        "access_key_id",
+        "secret_access_key",
+        "session_token",
+        "expiration",
+        "cookie_key",
+    ];
+
+    fn store_fields(storage: &KeyringStorage, fields: &[&str]) {
+        for field in fields {
+            let entry = storage.entry_for_field(field).unwrap();
+            entry.set_password("stored").unwrap();
+        }
+    }
+
+    fn is_stored(storage: &KeyringStorage, field: &str) -> bool {
+        let entry = storage.entry_for_field(field).unwrap();
+        entry.get_password().is_ok()
+    }
+
+    #[test]
+    fn deleting_missing_entries_succeeds() {
+        test_keychain::install();
+        let storage = KeyringStorage::new("delete-missing").unwrap();
+        assert!(storage.delete_session_credentials().is_ok());
+        assert!(storage.delete_credentials().is_ok());
+    }
+
+    #[test]
+    fn delete_credentials_reports_every_entry_it_could_not_remove() {
+        test_keychain::install();
+        let storage = KeyringStorage::new("delete-refused").unwrap();
+        store_fields(&storage, &ALL_FIELDS);
+
+        test_keychain::fail_deletes(true);
+        let result = storage.delete_credentials();
+        test_keychain::fail_deletes(false);
+
+        let message = result.expect_err("a refused delete must fail").to_string();
+        assert!(message.contains("6 keychain items"), "{message}");
+        for field in ALL_FIELDS {
+            assert!(
+                message.contains(&format!("delete-refused:{field} (")),
+                "{message}"
+            );
+            assert!(is_stored(&storage, field));
+        }
+    }
+
+    #[test]
+    fn delete_session_credentials_reports_failure_and_keeps_cookie_key() {
+        test_keychain::install();
+        let storage = KeyringStorage::new("delete-session-refused").unwrap();
+        store_fields(&storage, &["credentials", "cookie_key"]);
+
+        test_keychain::fail_deletes(true);
+        let result = storage.delete_session_credentials();
+        test_keychain::fail_deletes(false);
+
+        let message = result.expect_err("a refused delete must fail").to_string();
+        assert!(message.contains("5 keychain items"), "{message}");
+        assert!(!message.contains("cookie_key"), "{message}");
+
+        storage.delete_session_credentials().unwrap();
+        assert!(!is_stored(&storage, "credentials"));
+        assert!(is_stored(&storage, "cookie_key"));
     }
 
     #[test]
