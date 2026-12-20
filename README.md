@@ -40,7 +40,7 @@ remains the mature, widely-deployed option.
 | Installation | `npm install -g` | `cp` one binary |
 | Memory zeroing | Best-effort GC | `zeroize` (Drop-based) on every secret |
 | Cookie persistence | n/a (or plaintext) | ChaCha20-Poly1305 with rotating keyring-backed keys |
-| AI-agent fence | n/a | Opt-in per-profile password lock + `CLAUDECODE` / `AI_AGENT` consent gate |
+| AI-agent fence | n/a | Opt-in per-profile password lock + AI-agent consent gate (`CLAUDECODE`, `AI_AGENT` and the agents known to `is-ai-agent`) |
 | TUI config manager | n/a | `awzars tui` (full CRUD on `<config-dir>/config.toml` and `~/.aws/config`) |
 | Headless re-auth | Manual flag plumbing | Automatic in `credential-process` via saved cookies |
 | Remote Chrome | Limited | `CHROME_REMOTE_URL`; `ws://` only behind an explicit flag (`wss://` not usable yet, see [Remote Chrome](#remote-chrome)) |
@@ -1181,8 +1181,10 @@ To report a vulnerability, follow [`SECURITY.md`](SECURITY.md).
 
 ### Hardening against AI agents in the same shell
 
-awzars's built-in AI-consent gate refuses credential operations when
-`CLAUDECODE` or `AI_AGENT` is set in the environment. This stops *casual*
+awzars's built-in AI-consent gate refuses credential operations when the
+environment shows an AI coding agent: `CLAUDECODE`, `AI_AGENT`, or another
+agent's variable known to the [`is-ai-agent`](https://crates.io/crates/is-ai-agent)
+crate (Codex, Cursor, Gemini CLI, Copilot and others). This stops *casual*
 leakage (you forgot you'd unlocked, then opened Claude Code in the same
 shell). It does **not** stop an adversarial AI that runs `unset CLAUDECODE`
 before invoking `awzars`.

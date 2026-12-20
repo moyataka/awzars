@@ -1,7 +1,7 @@
 //! `set-password` command: set, change, or remove a profile's password lock.
 
 use crate::auth::lock;
-use crate::config::Config;
+use crate::config::{Config, Profile};
 use crate::error::{AwzarsError, Result};
 use std::io::IsTerminal;
 use zeroize::Zeroizing;
@@ -39,10 +39,7 @@ pub fn run(profile_name: &str, remove: bool, quiet: bool) -> Result<()> {
     }
 
     if remove {
-        let profile = config.get_profile_mut(profile_name)?;
-        profile.lock_verifier = None;
-        profile.lock_ttl_hours = None;
-        profile.lock_ai_markers = None;
+        clear_lock(config.get_profile_mut(profile_name)?);
         config.save()?;
         revoke_session_tokens(profile_name);
         if !quiet {
@@ -64,8 +61,7 @@ pub fn run(profile_name: &str, remove: bool, quiet: bool) -> Result<()> {
 
     let phc = lock::hash_password(&new)?;
 
-    let profile = config.get_profile_mut(profile_name)?;
-    profile.lock_verifier = Some(phc);
+    apply_lock(config.get_profile_mut(profile_name)?, phc);
     config.save()?;
 
     // Setting or changing the password ends every session's unlock: tokens
@@ -93,5 +89,47 @@ fn revoke_session_tokens(profile_name: &str) {
             error = %e,
             "could not remove every session unlock token"
         );
+    }
+}
+
+/// Drop the lock and the settings tied to it. Persistent AI consent goes too:
+/// while locked it was ignored, so keeping it would switch it back on
+/// unseen the moment the lock is removed.
+fn clear_lock(profile: &mut Profile) {
+    profile.lock_verifier = None;
+    profile.lock_ttl_hours = None;
+    profile.lock_ai_markers = None;
+    profile.allow_ai = false;
+}
+
+/// Set a new lock. Persistent AI consent is cleared so that a later
+/// `--remove` cannot bring back a consent given before the lock.
+fn apply_lock(profile: &mut Profile, phc: String) {
+    profile.lock_verifier = Some(phc);
+    profile.allow_ai = false;
+}
+
+#[cfg(test)]
+mod lock_state_tests {
+    use super::*;
+
+    #[test]
+    fn setting_or_removing_a_lock_clears_persistent_ai_consent() {
+        let mut profile = Profile {
+            allow_ai: true,
+            ..Default::default()
+        };
+        apply_lock(&mut profile, "verifier".into());
+        assert_eq!(profile.lock_verifier.as_deref(), Some("verifier"));
+        assert!(!profile.allow_ai);
+
+        profile.allow_ai = true;
+        profile.lock_ttl_hours = Some(2);
+        profile.lock_ai_markers = Some(vec![]);
+        clear_lock(&mut profile);
+        assert!(profile.lock_verifier.is_none());
+        assert!(profile.lock_ttl_hours.is_none());
+        assert!(profile.lock_ai_markers.is_none());
+        assert!(!profile.allow_ai);
     }
 }

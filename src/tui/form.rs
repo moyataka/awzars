@@ -152,6 +152,8 @@ impl ProfileForm {
         form.fields[IDX_NAME].cursor_pos = 0;
         form.original_name = None;
         form.password_locked = false;
+        // Consent belongs to the source profile; the copy starts without it.
+        form.toggles[TOGGLE_ALLOW_AI] = Some(false);
         form.focused = IDX_NAME;
         form.original_values[IDX_NAME] = String::new();
         form
@@ -1025,6 +1027,15 @@ mod tests {
             ProfileForm::clone_from("work", &profile).toggle_count(),
             TOGGLE_COUNT
         );
+    }
+
+    #[test]
+    fn cloned_profiles_start_without_persistent_ai_consent() {
+        let mut profile = valid_profile();
+        profile.allow_ai = true;
+        let mut form = ProfileForm::clone_from("work", &profile);
+        form.fields[IDX_NAME].value = "copy".into();
+        assert!(!form.to_profile().unwrap().1.allow_ai);
     }
 
     #[test]

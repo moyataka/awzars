@@ -629,6 +629,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.4",
+ "is-ai-agent",
  "jiff",
  "keyring",
  "libc",
@@ -2060,6 +2061,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25e659a4bb38e810ebc252e53b5814ff908a8c58c2a9ce2fae1bbec24cbf4e20"
 dependencies = [
  "memchr",
+ "serde",
+]
+
+[[package]]
+name = "is-ai-agent"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35de3f372699a96c3c8c8f482b1cd6a2a830bb37b151a60ec930f097b031dcc0"
+dependencies = [
  "serde",
 ]
 

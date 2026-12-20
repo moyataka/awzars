@@ -29,6 +29,7 @@
 use crate::config::Profile;
 use crate::error::{AwzarsError, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -39,9 +40,10 @@ use zeroize::Zeroizing;
 /// profile config supply one.
 pub const DEFAULT_TTL_HOURS: u64 = 8;
 
-/// Default AI environment markers checked against `std::env`. A profile may
-/// override this via `Profile.lock_ai_markers`. An empty override list disables
-/// AI detection for that profile.
+/// Default AI environment markers checked against `std::env`. Profiles that
+/// keep this list also run the `is-ai-agent` detector (see
+/// [`detect_ai_context`]). `Profile.lock_ai_markers` replaces both; an empty
+/// list disables AI detection for that profile.
 pub const DEFAULT_AI_MARKERS: &[&str] = &["CLAUDECODE", "AI_AGENT"];
 
 // --- Argon2id password hashing ---
@@ -1139,6 +1141,64 @@ pub fn effective_markers(profile: &Profile) -> Vec<String> {
     }
 }
 
+/// Return the environment variable that marks `profile`'s caller as an AI
+/// agent, or `None`.
+///
+/// The profile's markers ([`effective_markers`]) are checked first. A profile
+/// on the default list also runs `is-ai-agent`, which knows the variables many
+/// coding agents set (Codex, Cursor, Gemini CLI, Copilot and others). Only the
+/// environment is read, never the filesystem. Setting `lock_ai_markers`
+/// replaces both, so an empty list still turns detection off.
+pub fn detect_ai_context(profile: &Profile) -> Option<String> {
+    detect_ai_context_with(profile, |name| {
+        std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+    })
+}
+
+fn detect_ai_context_with<E>(profile: &Profile, env: E) -> Option<String>
+where
+    E: Fn(&str) -> Option<String>,
+{
+    if let Some(marker) = effective_markers(profile)
+        .into_iter()
+        .find(|m| env(m).is_some())
+    {
+        return Some(marker);
+    }
+    if profile.lock_ai_markers.is_some() {
+        return None;
+    }
+    known_agent_marker(env)
+}
+
+/// Name of the variable through which `is-ai-agent` recognised an agent. The
+/// value is never returned: some agents put session IDs in it.
+fn known_agent_marker<E>(env: E) -> Option<String>
+where
+    E: Fn(&str) -> Option<String>,
+{
+    let agent = is_ai_agent::detect_with(env, |_| false)?;
+    Some(match agent.signal {
+        is_ai_agent::Signal::EnvVar { name, .. } => name.to_string(),
+        _ => agent.name.to_string(),
+    })
+}
+
+/// The profile the gate checks when `login` overrides the stored tenant, app
+/// or role. Persistent AI consent (`allow_ai`) covers only the stored
+/// identity, so an override turns it off for that call and the gate asks
+/// again.
+pub fn gate_profile(profile: &Profile, identity_overridden: bool) -> Cow<'_, Profile> {
+    if identity_overridden && profile.allow_ai {
+        Cow::Owned(Profile {
+            allow_ai: false,
+            ..profile.clone()
+        })
+    } else {
+        Cow::Borrowed(profile)
+    }
+}
+
 /// Hard cap (in hours) on any resolved unlock TTL, mirroring the CLI ratchet
 /// in `cli::args::LOCK_TTL_HARD_CAP_HOURS`. Pinned here too so the
 /// profile-stored override (`Profile.lock_ttl_hours`) cannot quietly defeat
@@ -1220,8 +1280,7 @@ fn enforce_in_boot(
     persist_consent: bool,
     boot: Option<&str>,
 ) -> Result<GateOutcome> {
-    let markers = effective_markers(profile);
-    let ai_marker = is_ai_context(&markers);
+    let ai_marker = detect_ai_context(profile);
 
     // Fast path: nothing to enforce.
     if profile.lock_verifier.is_none() && (ai_marker.is_none() || profile.allow_ai) {
@@ -2141,6 +2200,108 @@ mod tests {
         };
         let got = effective_markers(&p);
         assert!(got.iter().any(|m| m == "CLAUDECODE"));
+    }
+
+    /// Environment lookup over a fixed list, for the detector tests.
+    fn env_of<'a>(
+        vars: &'a [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn known_agents_are_detected_by_variable_name() {
+        let default = Profile::default();
+        assert_eq!(detect_ai_context_with(&default, env_of(&[])), None);
+        assert_eq!(
+            detect_ai_context_with(&default, env_of(&[("CLAUDECODE", "1")])).as_deref(),
+            Some("CLAUDECODE")
+        );
+        for (name, value) in [
+            ("CODEX_SANDBOX", "seatbelt"),
+            ("GEMINI_CLI", "1"),
+            ("CURSOR_AGENT", "1"),
+        ] {
+            assert_eq!(
+                detect_ai_context_with(&default, env_of(&[(name, value)])).as_deref(),
+                Some(name),
+                "{name}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn detected_marker_never_carries_the_variable_value() {
+        const ID: &str = "019b3f9c-session-value";
+        let found = detect_ai_context_with(
+            &Profile::default(),
+            env_of(&[("CODEX_SANDBOX", "seatbelt"), ("CODEX_THREAD_ID", ID)]),
+        )
+        .expect("codex is detected");
+        assert!(!found.contains(ID), "{found}");
+    }
+
+    #[test]
+    fn ide_terminals_and_ci_are_not_agents() {
+        let default = Profile::default();
+        for (k, v) in [
+            ("TERM_PROGRAM", "vscode"),
+            ("TERM_PROGRAM", "zed"),
+            ("GITHUB_ACTIONS", "true"),
+            ("CI", "true"),
+        ] {
+            assert_eq!(
+                detect_ai_context_with(&default, env_of(&[(k, v)])),
+                None,
+                "{k}={v}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_marker_list_replaces_library_detection() {
+        let codex = env_of(&[("CODEX_SANDBOX", "seatbelt")]);
+        let off = Profile {
+            lock_ai_markers: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(detect_ai_context_with(&off, &codex), None);
+        let custom = Profile {
+            lock_ai_markers: Some(vec!["MY_AGENT".into()]),
+            ..Default::default()
+        };
+        assert_eq!(detect_ai_context_with(&custom, &codex), None);
+        assert_eq!(
+            detect_ai_context_with(&custom, env_of(&[("MY_AGENT", "")])).as_deref(),
+            Some("MY_AGENT")
+        );
+    }
+
+    #[test]
+    fn identity_overrides_drop_persistent_ai_consent() {
+        let _guard = temp_xdg();
+        const MARKER: &str = "AWZARS_OVERRIDE_CONSENT_TEST";
+        std::env::set_var(MARKER, "1");
+        let profile = Profile {
+            allow_ai: true,
+            lock_ai_markers: Some(vec![MARKER.into()]),
+            ..Default::default()
+        };
+        assert!(gate_profile(&profile, false).allow_ai);
+        assert!(!gate_profile(&profile, true).allow_ai);
+        assert!(matches!(
+            enforce("override", &gate_profile(&profile, false), false, false),
+            Ok(GateOutcome::NotLocked)
+        ));
+        assert!(matches!(
+            enforce("override", &gate_profile(&profile, true), false, false),
+            Err(AwzarsError::AiContextBlocked { .. })
+        ));
+        std::env::remove_var(MARKER);
     }
 
     #[test]

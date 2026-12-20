@@ -139,10 +139,53 @@ pub fn credential_identity_changed(prev: &Profile, next: &Profile) -> bool {
         || prev.role_arn != next.role_arn
 }
 
+/// Clear persistent AI consent when an edit changes the sign-in identity.
+/// Consent was given for one tenant, app and role and does not carry over
+/// to another; a consent switched on in the same edit is kept. Returns
+/// `true` when consent was cleared.
+pub fn drop_ai_consent_on_identity_change(prev: &Profile, next: &mut Profile) -> bool {
+    if prev.allow_ai && next.allow_ai && credential_identity_changed(prev, next) {
+        next.allow_ai = false;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::AzureConfig;
+
+    #[test]
+    fn identity_changes_clear_persistent_ai_consent() {
+        let prev = Profile {
+            allow_ai: true,
+            role_arn: Some("arn:aws:iam::111111111111:role/A".into()),
+            ..Default::default()
+        };
+        let mut same = prev.clone();
+        same.region = Some("eu-west-1".into());
+        assert!(!drop_ai_consent_on_identity_change(&prev, &mut same));
+        assert!(same.allow_ai);
+
+        let mut moved = prev.clone();
+        moved.role_arn = Some("arn:aws:iam::111111111111:role/B".into());
+        assert!(drop_ai_consent_on_identity_change(&prev, &mut moved));
+        assert!(!moved.allow_ai);
+
+        let before = Profile {
+            allow_ai: false,
+            ..prev.clone()
+        };
+        let mut granted_now = moved.clone();
+        granted_now.allow_ai = true;
+        assert!(!drop_ai_consent_on_identity_change(
+            &before,
+            &mut granted_now
+        ));
+        assert!(granted_now.allow_ai);
+    }
 
     #[test]
     fn orphan_scan_uses_the_configured_aws_file() {

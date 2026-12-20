@@ -66,12 +66,15 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_ttl_hours: Option<u64>,
 
-    /// Override the built-in AI marker list (`CLAUDECODE`, `AI_AGENT`).
-    /// `Some(vec![])` disables AI detection for this profile.
+    /// Replace the built-in AI detection (`CLAUDECODE`, `AI_AGENT` and the
+    /// `is-ai-agent` detector) with this marker list. `Some(vec![])`
+    /// disables AI detection for this profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_ai_markers: Option<Vec<String>>,
 
     /// Persistent AI consent across sessions; does not bypass password locks.
+    /// Cleared when a password lock is set or removed, when the profile is
+    /// cloned, and when an edit changes its tenant, app or role.
     #[serde(default)]
     pub allow_ai: bool,
 

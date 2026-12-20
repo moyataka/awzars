@@ -53,11 +53,15 @@ pub async fn execute(args: &Args) -> Result<()> {
     let prev_profile = config.profiles.get(&args.profile).cloned();
 
     // Create or update profile
-    let profile = build_profile(prev_profile.as_ref(), azure_config, role_arn, remember_me);
+    let mut profile = build_profile(prev_profile.as_ref(), azure_config, role_arn, remember_me);
 
     let identity_changed = prev_profile
         .as_ref()
         .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
+        .unwrap_or(false);
+    let consent_cleared = prev_profile
+        .as_ref()
+        .map(|prev| crate::config::cleanup::drop_ai_consent_on_identity_change(prev, &mut profile))
         .unwrap_or(false);
 
     config.set_profile(&args.profile, profile);
@@ -71,6 +75,11 @@ pub async fn execute(args: &Args) -> Result<()> {
 
     if !args.quiet {
         println!("Profile '{}' configured successfully", args.profile);
+        if consent_cleared {
+            println!(
+                "Persistent AI consent was turned off because the tenant, app or role changed."
+            );
+        }
     }
 
     // Add-time only, and only when a real terminal is attached so non-interactive
