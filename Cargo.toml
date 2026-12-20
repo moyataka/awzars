@@ -2,6 +2,9 @@
 name = "awzars"
 version = "1.0.6"
 edition = "2021"
+# Lowest toolchain that builds the locked dependency set: the AWS SDK crates
+# declare 1.94.1 (awzars itself needs 1.89 for File::try_lock).
+rust-version = "1.94.1"
 authors = ["paul <awzars.net141@passmail.net>"]
 license = "MIT"
 description = "Modern Rust-based Azure AD to AWS credential federation"

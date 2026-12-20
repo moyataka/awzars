@@ -34,6 +34,7 @@ fn grants_require_the_secret_and_reject_other_profiles_targets_capabilities_and_
     let (grant, secret) = McpClientGrant::enroll(
         "work",
         &profile,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into(),
     )
@@ -126,6 +127,7 @@ fn edits_to_source_lock_or_target_invalidate_the_enrollment() {
     let (grant, secret) = McpClientGrant::enroll(
         "work",
         &original,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into(),
     )
@@ -169,10 +171,14 @@ fn enrollment_rejects_empty_unknown_or_disabled_permissions() {
         ("missing", [ReadOnlyCapability::S3ListBuckets].into()),
         ("workload", [ReadOnlyCapability::EksDescribeCluster].into()),
     ] {
-        assert!(
-            McpClientGrant::enroll("work", &profile, target.parse().unwrap(), capabilities)
-                .is_err()
-        );
+        assert!(McpClientGrant::enroll(
+            "work",
+            &profile,
+            &"incident-agent".parse().unwrap(),
+            target.parse().unwrap(),
+            capabilities,
+        )
+        .is_err());
     }
 }
 
@@ -190,8 +196,14 @@ fn generic_reads_require_the_new_grant_and_an_exact_catalog_operation() {
         ("new", ReadOnlyCapability::AwsRead),
     ] {
         let client: McpClientName = client_name.parse().unwrap();
-        let (grant, secret) =
-            McpClientGrant::enroll("work", &profile, target.clone(), [capability].into()).unwrap();
+        let (grant, secret) = McpClientGrant::enroll(
+            "work",
+            &profile,
+            &client,
+            target.clone(),
+            [capability].into(),
+        )
+        .unwrap();
         profile
             .read_only
             .as_mut()
@@ -245,6 +257,7 @@ fn profile_switch_blocks_grants_without_revoking_them_and_delivery_rechecks_auth
     assert!(McpClientGrant::enroll(
         "work",
         &original,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into()
     )
@@ -253,6 +266,7 @@ fn profile_switch_blocks_grants_without_revoking_them_and_delivery_rechecks_auth
     let (grant, secret) = McpClientGrant::enroll(
         "work",
         &original,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into(),
     )
@@ -312,6 +326,7 @@ fn profile_switch_blocks_grants_without_revoking_them_and_delivery_rechecks_auth
     let (replacement, _) = McpClientGrant::enroll(
         "work",
         &changed,
+        &client,
         target,
         [ReadOnlyCapability::S3ListBuckets].into(),
     )
@@ -335,32 +350,43 @@ fn profile_switch_blocks_grants_without_revoking_them_and_delivery_rechecks_auth
 fn bindings_need_the_keychain_key_and_cannot_be_recomputed_from_the_config() {
     crate::storage::keyring::test_keychain::install();
     let profile = profile();
+    let client: McpClientName = "incident-agent".parse().unwrap();
     let target: TargetName = "workload".parse().unwrap();
     let (grant, _secret) = McpClientGrant::enroll(
         "work",
         &profile,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into(),
     )
     .unwrap();
-    assert!(grant.matches_profile("work", &profile).unwrap());
+    assert!(grant.matches_profile("work", &client, &profile).unwrap());
 
     // The unkeyed digest of the same document is not a valid binding.
     use sha2::Digest;
-    let unkeyed: String =
-        sha2::Sha256::digest(EnrollmentBinding::document("work", &profile, &target).unwrap())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+    let unkeyed: String = sha2::Sha256::digest(
+        EnrollmentBinding::document(
+            "work",
+            &profile,
+            &client,
+            &target,
+            &grant.capabilities,
+            &grant.secret_verifier,
+        )
+        .unwrap(),
+    )
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
     let forged = McpClientGrant {
         binding: EnrollmentBinding::try_from(unkeyed).unwrap(),
         ..grant.clone()
     };
-    assert!(!forged.matches_profile("work", &profile).unwrap());
+    assert!(!forged.matches_profile("work", &client, &profile).unwrap());
 
     // Without the keychain item nothing verifies, and nothing is created.
     crate::storage::keyring::test_keychain::install();
-    assert!(grant.matches_profile("work", &profile).is_err());
+    assert!(grant.matches_profile("work", &client, &profile).is_err());
     assert!(binding_key("work", false).is_err());
 }
 
@@ -368,4 +394,100 @@ fn bindings_need_the_keychain_key_and_cannot_be_recomputed_from_the_config() {
 fn a_binding_key_serves_only_the_config_file_it_was_created_for() {
     assert!(check_key_owner("/home/a/config.toml", "/home/a/config.toml").is_ok());
     assert!(check_key_owner("/home/a/config.toml", "/tmp/forged/config.toml").is_err());
+}
+
+#[test]
+fn an_unusable_grant_verifier_blocks_only_that_client_not_the_config() {
+    let mut profile = profile();
+    let client: McpClientName = "incident-agent".parse().unwrap();
+    let target: TargetName = "workload".parse().unwrap();
+    let (grant, secret) = McpClientGrant::enroll(
+        "work",
+        &profile,
+        &client,
+        target.clone(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    profile
+        .read_only
+        .as_mut()
+        .unwrap()
+        .insert_client(client.clone(), grant)
+        .unwrap();
+    let serialized = toml::to_string(&profile).unwrap();
+    assert!(serialized.contains("m=65536"));
+    let mut config = crate::config::Config::default();
+    config.set_profile("work", profile);
+    let document = toml::to_string(&config)
+        .unwrap()
+        .replace("m=65536", "m=999999999");
+
+    let config: crate::config::Config = toml::from_str(&document).unwrap();
+    let profile = config.get_profile("work").unwrap();
+    let error = profile
+        .authenticate_mcp(
+            "work",
+            &client,
+            &target,
+            ReadOnlyCapability::S3ListBuckets,
+            &secret,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(error, AwzarsError::McpAuthentication), "{error:?}");
+    assert_eq!(toml::to_string(&config).unwrap(), document);
+}
+
+#[test]
+fn a_binding_covers_the_client_name_capabilities_and_secret_verifier() {
+    crate::storage::keyring::test_keychain::install();
+    let mut profile = profile();
+    profile
+        .read_only
+        .as_mut()
+        .unwrap()
+        .targets
+        .get_mut(&"workload".parse::<TargetName>().unwrap())
+        .unwrap()
+        .capabilities
+        .insert(ReadOnlyCapability::Ec2DescribeInstances);
+    let client: McpClientName = "incident-agent".parse().unwrap();
+    let (grant, _secret) = McpClientGrant::enroll(
+        "work",
+        &profile,
+        &client,
+        "workload".parse().unwrap(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    assert!(grant.matches_profile("work", &client, &profile).unwrap());
+
+    // The same grant stored under another client name.
+    let other: McpClientName = "other-agent".parse().unwrap();
+    assert!(!grant.matches_profile("work", &other, &profile).unwrap());
+
+    // The binding copied onto a grant whose verifier holds another secret.
+    let (_, attacker_secret) = McpClientGrant::enroll(
+        "work",
+        &profile,
+        &other,
+        "workload".parse().unwrap(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    let copied_binding = McpClientGrant {
+        secret_verifier: attacker_secret.verifier().unwrap(),
+        ..grant.clone()
+    };
+    assert!(!copied_binding
+        .matches_profile("work", &client, &profile)
+        .unwrap());
+
+    // Capabilities widened after enrollment.
+    let mut widened = grant.clone();
+    widened
+        .capabilities
+        .insert(ReadOnlyCapability::Ec2DescribeInstances);
+    assert!(!widened.matches_profile("work", &client, &profile).unwrap());
 }

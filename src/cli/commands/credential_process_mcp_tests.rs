@@ -53,6 +53,7 @@ async fn authenticated_reads_do_not_open_the_normal_gate_or_return_source_creden
     let (grant, secret) = McpClientGrant::enroll(
         "work",
         &profile,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into(),
     )
@@ -160,6 +161,7 @@ async fn authenticated_reads_do_not_open_the_normal_gate_or_return_source_creden
     let (grant, passwordless_secret) = McpClientGrant::enroll(
         "work",
         &passwordless,
+        &client,
         target.clone(),
         [ReadOnlyCapability::S3ListBuckets].into(),
     )

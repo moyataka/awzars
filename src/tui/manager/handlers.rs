@@ -204,7 +204,16 @@ impl ConfigManager {
             Ok((name, mut profile)) => {
                 // Read config.toml again right before writing and change only
                 // this profile, so changes made outside the TUI since it was
-                // loaded are kept. The re-read is best effort: no file lock.
+                // loaded are kept. The update lock keeps an MCP management
+                // command or `configure` from writing in between.
+                let update_guard = match crate::cli::commands::mcp_client::management_update_guard()
+                {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        self.status = Some((StatusLevel::Error, format!("Not saved: {}", e)));
+                        return;
+                    }
+                };
                 let mut updated_config = match crate::config::Config::load() {
                     Ok(config) => config,
                     Err(e) => {
@@ -283,6 +292,7 @@ impl ConfigManager {
                     return;
                 }
                 self.config = updated_config;
+                drop(update_guard);
 
                 // Wipe stale cached/keyring STS credentials so the next
                 // `credential-process` call re-authenticates against the
