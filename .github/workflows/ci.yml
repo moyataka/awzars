@@ -21,6 +21,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # Pinned stable toolchain; bump deliberately (same value in release.yml).
+  RUST_TOOLCHAIN: "1.99.1"
 
 jobs:
   test:
@@ -35,10 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust (stable)
+      - name: Install Rust (pinned)
         run: |
-          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -59,10 +61,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust (stable + musl target)
+      - name: Install Rust (pinned + musl target)
         run: |
-          rustup toolchain install stable --profile minimal -t x86_64-unknown-linux-musl
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -t x86_64-unknown-linux-musl
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -111,10 +113,10 @@ jobs:
           # Push: full history, so the commit before the push is available.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
-      - name: Install Rust (stable)
+      - name: Install Rust (pinned)
         run: |
-          rustup toolchain install stable --profile minimal -c rustfmt
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Install pre-commit
         run: |
