@@ -249,6 +249,20 @@ impl ConfigManager {
                     profile.mcp_readonly_accessible = prev.mcp_readonly_accessible;
                 }
 
+                // Persistent AI consent must come from a human. When this TUI
+                // itself runs under an AI agent, refuse to switch it on; an
+                // already-granted consent is left as it is.
+                let ai_consent_refused = if profile.allow_ai
+                    && !prev_profile.as_ref().is_some_and(|prev| prev.allow_ai)
+                {
+                    crate::auth::lock::detect_ai_context(&profile)
+                } else {
+                    None
+                };
+                if ai_consent_refused.is_some() {
+                    profile.allow_ai = false;
+                }
+
                 let identity_changed = prev_profile
                     .as_ref()
                     .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
@@ -275,6 +289,13 @@ impl ConfigManager {
                 // current profile rather than returning a session minted for
                 // the previous role / tenant / app id.
                 let mut warnings: Vec<String> = Vec::new();
+                if let Some(marker) = ai_consent_refused {
+                    warnings.push(format!(
+                        "{}: allow AI was not turned on because an AI agent was detected ({}); \
+                         enable it from a terminal without an AI agent",
+                        name, marker
+                    ));
+                }
                 if consent_cleared {
                     warnings.push(format!(
                         "{}: persistent AI consent turned off because the tenant, app or role changed",
