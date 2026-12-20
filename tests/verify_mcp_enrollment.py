@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -37,6 +38,8 @@ class EnrollmentTests(unittest.TestCase):
         self.configuration.write_text(CONFIG)
         self.environment = dict(os.environ)
         self.environment.pop("AWZARS_MCP_TEST_AI", None)
+        # Never reach a remote browser if a request unexpectedly authenticates.
+        self.environment.pop("CHROME_REMOTE_URL", None)
         self.environment.update(XDG_RUNTIME_DIR=str(self.root),
                                 AWZARS_SESSION_ID="mcp_enrollment_test",
                                 TOKIO_WORKER_THREADS="2", TERM="xterm")
@@ -44,6 +47,14 @@ class EnrollmentTests(unittest.TestCase):
 
     def terminal(self, arguments, answers=(), environment=None, capture=False,
                  before_answer=None):
+        """Run the CLI on a pseudo-terminal and answer its hidden prompts.
+
+        An answer is written only once its prompt has appeared and the child
+        has turned terminal echo off for it. The set-password prompts print
+        first and then switch echo off with TCSAFLUSH, which discards input
+        that arrived before the switch, so answering on the prompt text alone
+        races and can leave the child waiting for input.
+        """
         reader, writer = os.pipe() if capture else (None, None)
         child, master = pty.fork()
         if child == 0:
@@ -75,7 +86,8 @@ class EnrollmentTests(unittest.TestCase):
                     output.extend(chunk)
                 if reader is not None and select.select([reader], [], [], 0)[0]:
                     private.extend(os.read(reader, 4096))
-                if pending and pending[0][0] in output[cursor:]:
+                if (pending and pending[0][0] in output[cursor:]
+                        and not termios.tcgetattr(master)[3] & termios.ECHO):
                     prompt, answer = pending.pop(0)
                     cursor = output.index(prompt, cursor) + len(prompt)
                     if before_answer is not None:
@@ -114,7 +126,7 @@ class EnrollmentTests(unittest.TestCase):
             check=False,
         )
 
-    def test_enrollment_rejection_password_change_and_revocation(self):
+    def test_enrollment_rejection_revocation_and_password_change(self):
         status, output = self.terminal(["set-password"], [
             (b"New password for", b"test-password"),
             (b"Confirm new password", b"test-password"),
@@ -154,17 +166,42 @@ class EnrollmentTests(unittest.TestCase):
             self.assertEqual(response.stdout, b"")
             self.assertNotIn(secret.strip(), response.stderr)
 
+        # A second client stays enrolled to check the password change below.
+        second_file = self.root / "second.secret"
+        second_arguments = [item.replace("incident-agent", "second-agent")
+                            for item in arguments[:-1]] + [str(second_file)]
+        status, output = self.terminal(second_arguments,
+                                       [(b"manage MCP access", b"test-password")])
+        self.assertEqual(status, 0, output)
+        second = second_file.read_bytes()
+
+        # Revoke while nothing else has changed: the same secret, client and
+        # capability would authenticate, so only the revocation can refuse it.
+        status, output = self.terminal(["revoke-mcp", "--client", "incident-agent"],
+                                       [(b"manage MCP access", b"test-password")])
+        self.assertEqual(status, 0, output)
+        response = self.request(secret)
+        self.assertEqual(response.returncode, 12, response.stderr)
+        self.assertEqual(response.stdout, b"")
+        stored = self.configuration.read_text()
+        self.assertNotIn("[profiles.work.read_only.clients.incident-agent]", stored)
+        self.assertIn("[profiles.work.read_only.clients.second-agent]", stored)
+
+        # Changing the password invalidates the remaining grant on its own.
         status, output = self.terminal(["set-password"], [
             (b"Current password for", b"test-password"),
             (b"New password for", b"changed-password"),
             (b"Confirm new password", b"changed-password"),
         ])
         self.assertEqual(status, 0, output)
-        self.assertEqual(self.request(secret).returncode, 12)
-        status, output = self.terminal(["revoke-mcp", "--client", "incident-agent"],
+        self.assertIn("[profiles.work.read_only.clients.second-agent]",
+                      self.configuration.read_text())
+        response = self.request(second, client="second-agent")
+        self.assertEqual(response.returncode, 12, response.stderr)
+        self.assertEqual(response.stdout, b"")
+        status, output = self.terminal(["revoke-mcp", "--client", "second-agent"],
                                        [(b"manage MCP access", b"changed-password")])
         self.assertEqual(status, 0, output)
-        self.assertEqual(self.request(secret).returncode, 12)
         self.assertNotIn("[profiles.work.read_only.clients.", self.configuration.read_text())
         self.assertEqual(secret_file.read_bytes(), secret)
         self.assertFalse(list((self.root / "awzars" / "sessions").glob("*.json")))
