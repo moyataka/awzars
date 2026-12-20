@@ -84,7 +84,7 @@ pub struct LoginParams {
     pub headless: bool,
     pub no_sandbox: bool,
     pub remember_me: bool,
-    pub allow_insecure_remote_chrome: bool,
+    pub allow_insecure_remote_chrome: crate::browser::chromium::InsecureRemoteChrome,
 }
 
 /// Result of a successful login: credentials plus the role ARN that was
@@ -679,7 +679,10 @@ pub async fn execute(args: &Args) -> Result<()> {
         headless: login_args.headless,
         no_sandbox: login_args.resolved_no_sandbox(profile),
         remember_me,
-        allow_insecure_remote_chrome: login_args.allow_insecure_remote_chrome,
+        allow_insecure_remote_chrome: crate::browser::chromium::InsecureRemoteChrome::resolve(
+            login_args.allow_insecure_remote_chrome,
+            false,
+        ),
     };
 
     // Profile scope re-checks stored credentials once it holds the lock.

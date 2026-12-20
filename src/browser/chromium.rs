@@ -217,6 +217,34 @@ fn should_close_browser(is_remote: bool) -> bool {
     !is_remote
 }
 
+/// Who permitted an unencrypted `ws://` remote Chrome connection, and so for
+/// which hosts it is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InsecureRemoteChrome {
+    /// `wss://` only.
+    #[default]
+    Refused,
+    /// The persisted profile setting: `ws://` only to a loopback host, such
+    /// as the local end of an SSH tunnel. A long-lived setting must not keep
+    /// allowing plaintext credentials across a network.
+    LoopbackOnly,
+    /// The explicit per-invocation `--allow-insecure-remote-chrome` flag.
+    AnyHost,
+}
+
+impl InsecureRemoteChrome {
+    /// The CLI flag wins over the profile setting.
+    pub fn resolve(cli_flag: bool, profile_setting: bool) -> Self {
+        if cli_flag {
+            Self::AnyHost
+        } else if profile_setting {
+            Self::LoopbackOnly
+        } else {
+            Self::Refused
+        }
+    }
+}
+
 /// Azure AD login browser automation
 pub struct AzureLoginBrowser {
     browser: Option<Browser>,
@@ -247,7 +275,7 @@ impl AzureLoginBrowser {
         no_sandbox: bool,
         remember_me: bool,
         profile: &str,
-        allow_insecure_remote_chrome: bool,
+        allow_insecure_remote_chrome: InsecureRemoteChrome,
     ) -> Result<Self> {
         crate::util::interrupt::check()?;
         // Check for remote Chrome URL.
@@ -277,7 +305,7 @@ impl AzureLoginBrowser {
     async fn connect_remote(
         ws_url: &str,
         headless: bool,
-        allow_insecure: bool,
+        allow_insecure: InsecureRemoteChrome,
         remember_me: bool,
         profile: &str,
     ) -> Result<Self> {
@@ -709,16 +737,28 @@ impl AzureLoginBrowser {
 
 /// Validate a Chrome DevTools WebSocket URL.
 ///
-/// Requires `wss://` by default (or `ws://` only if `allow_insecure` is true),
+/// Requires `wss://` by default (`ws://` only as `allow_insecure` permits),
 /// a non-empty host, and no embedded userinfo (username/password).
 /// Returns the parsed URL on success.
-fn validate_ws_url(raw: &str, allow_insecure: bool) -> Result<url::Url> {
+fn validate_ws_url(raw: &str, allow_insecure: InsecureRemoteChrome) -> Result<url::Url> {
     let parsed = url::Url::parse(raw)
         .map_err(|e| AwzarsError::Browser(format!("Invalid CHROME_REMOTE_URL: {}", e)))?;
 
     match parsed.scheme() {
         "wss" => {}
-        "ws" if allow_insecure => {}
+        "ws" if allow_insecure == InsecureRemoteChrome::AnyHost => {}
+        "ws" if allow_insecure == InsecureRemoteChrome::LoopbackOnly => {
+            if !is_loopback_url(&parsed) {
+                return Err(AwzarsError::Browser(
+                    "CHROME_REMOTE_URL uses ws:// (unencrypted) to a non-loopback host. \
+                     The profile's allow_insecure_remote_chrome setting permits ws:// only \
+                     to localhost, 127.0.0.0/8 or ::1, such as an SSH tunnel. Use wss://, \
+                     tunnel to a loopback port, or pass --allow-insecure-remote-chrome for \
+                     this invocation."
+                        .to_string(),
+                ));
+            }
+        }
         "ws" => {
             return Err(AwzarsError::Browser(
                 "CHROME_REMOTE_URL uses ws:// (unencrypted). \
@@ -879,32 +919,90 @@ mod tests {
 
     #[test]
     fn test_validate_ws_url_accepts_wss() {
-        assert!(validate_ws_url("wss://host:9222/devtools/browser/abc", false).is_ok());
+        assert!(validate_ws_url(
+            "wss://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::Refused
+        )
+        .is_ok());
     }
 
     #[test]
     fn test_validate_ws_url_rejects_ws_by_default() {
-        assert!(validate_ws_url("ws://host:9222/devtools/browser/abc", false).is_err());
+        assert!(validate_ws_url(
+            "ws://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::Refused
+        )
+        .is_err());
     }
 
     #[test]
     fn test_validate_ws_url_accepts_ws_with_insecure_flag() {
-        assert!(validate_ws_url("ws://host:9222/devtools/browser/abc", true).is_ok());
+        assert!(validate_ws_url(
+            "ws://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::AnyHost
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_profile_setting_allows_ws_only_to_loopback_hosts() {
+        for url in [
+            "ws://localhost:9222/devtools/browser/abc",
+            "ws://127.0.0.1:9222/devtools/browser/abc",
+            "ws://127.5.6.7:9222/devtools/browser/abc",
+            "ws://[::1]:9222/devtools/browser/abc",
+            "wss://chrome.example.com:9222/devtools/browser/abc",
+        ] {
+            assert!(
+                validate_ws_url(url, InsecureRemoteChrome::LoopbackOnly).is_ok(),
+                "{url}"
+            );
+        }
+        for url in [
+            "ws://chrome.example.com:9222/devtools/browser/abc",
+            "ws://10.0.0.42:9222/devtools/browser/abc",
+            "ws://localhost.example.com:9222/devtools/browser/abc",
+            "ws://[2001:db8::1]:9222/devtools/browser/abc",
+            "ws://[::ffff:10.0.0.1]:9222/devtools/browser/abc",
+        ] {
+            let error = validate_ws_url(url, InsecureRemoteChrome::LoopbackOnly).unwrap_err();
+            assert!(error.to_string().contains("non-loopback"), "{url}: {error}");
+            // The explicit flag still accepts them.
+            assert!(validate_ws_url(url, InsecureRemoteChrome::AnyHost).is_ok());
+        }
+        assert_eq!(
+            InsecureRemoteChrome::resolve(true, false),
+            InsecureRemoteChrome::AnyHost
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(true, true),
+            InsecureRemoteChrome::AnyHost
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(false, true),
+            InsecureRemoteChrome::LoopbackOnly
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(false, false),
+            InsecureRemoteChrome::Refused
+        );
     }
 
     #[test]
     fn test_validate_ws_url_rejects_http() {
-        assert!(validate_ws_url("http://host:9222/", false).is_err());
+        assert!(validate_ws_url("http://host:9222/", InsecureRemoteChrome::Refused).is_err());
     }
 
     #[test]
     fn test_validate_ws_url_rejects_userinfo() {
-        assert!(validate_ws_url("ws://user:pass@host:9222/", true).is_err());
+        assert!(
+            validate_ws_url("ws://user:pass@host:9222/", InsecureRemoteChrome::AnyHost).is_err()
+        );
     }
 
     #[test]
     fn test_validate_ws_url_rejects_garbage() {
-        assert!(validate_ws_url("not a url", false).is_err());
+        assert!(validate_ws_url("not a url", InsecureRemoteChrome::Refused).is_err());
     }
 
     #[test]
@@ -1227,9 +1325,15 @@ mod tests {
     async fn test_remote_shutdown_keeps_remote_chrome_running() {
         let (mut chrome, _profile, port, ws_url) = launch_throwaway_chrome();
 
-        let mut awz = AzureLoginBrowser::connect_remote(&ws_url, true, true, false, "test")
-            .await
-            .unwrap();
+        let mut awz = AzureLoginBrowser::connect_remote(
+            &ws_url,
+            true,
+            InsecureRemoteChrome::AnyHost,
+            false,
+            "test",
+        )
+        .await
+        .unwrap();
         let page = awz
             .browser
             .as_ref()

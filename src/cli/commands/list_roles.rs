@@ -44,7 +44,7 @@ pub async fn execute(args: &Args) -> Result<()> {
                 no_sandbox,
                 persistent_profile,
                 &args.profile,
-                false,
+                crate::browser::chromium::InsecureRemoteChrome::Refused,
             )
             .await?;
             browser.set_quiet(args.quiet);

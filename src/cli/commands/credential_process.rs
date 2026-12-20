@@ -207,8 +207,11 @@ async fn refresh_credentials(
     // default to true (unless the CLI flag or profile config explicitly overrides).
     let headless = cli_headless || profile.headless.unwrap_or(true);
     let no_sandbox = cli_no_sandbox || profile.no_sandbox.unwrap_or(false);
-    let allow_insecure =
-        cli_allow_insecure || profile.allow_insecure_remote_chrome.unwrap_or(false);
+    // The persisted setting allows ws:// only to loopback; the flag, any host.
+    let allow_insecure = crate::browser::chromium::InsecureRemoteChrome::resolve(
+        cli_allow_insecure,
+        profile.allow_insecure_remote_chrome.unwrap_or(false),
+    );
     let remember_me = profile.remember_me.unwrap_or(true);
 
     // Pre-flight: when using local Chrome for re-auth, verify a session exists.
