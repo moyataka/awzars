@@ -715,6 +715,34 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_rejects_offsetless_partial_and_trailing_garbage_times() {
+        // `jiff::Timestamp` needs a full RFC 3339 instant with an offset: a
+        // local time, a bare date, or extra text after the offset is refused
+        // rather than guessed at.
+        let nb = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let na = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
+        let issuer = format!("https://sts.windows.net/{}/", TENANT_ID);
+        for bad in [
+            "2026-12-20T13:56:25",
+            "2026-12-20",
+            "2026-12-20T13:56:25Zjunk",
+        ] {
+            for (not_before, not_on_or_after, attribute) in [
+                (bad, na.as_str(), "NotBefore"),
+                (nb.as_str(), bad, "NotOnOrAfter"),
+            ] {
+                let xml = build_assertion_xml(&issuer, AUDIENCE, not_before, not_on_or_after);
+                let err = SamlAssertion::parse(&encode(&xml), TENANT_ID, AUDIENCE).unwrap_err();
+                assert!(
+                    matches!(err, AwzarsError::Saml(ref m)
+                        if m.contains(attribute) && m.contains("not a valid timestamp")),
+                    "{attribute}={bad}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_extract_conditions_parses_audiences() {
         let xml = valid_xml();
         let doc = roxmltree::Document::parse(&xml).unwrap();
