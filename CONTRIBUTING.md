@@ -44,7 +44,7 @@ Each issue and pull request gets one type label and any extra labels that apply.
    cargo deny --locked check
    ```
 
-   Rust 1.91.1 or newer is required with the committed `Cargo.lock`. `cargo deny` needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) installed.
+   Rust 1.94.1 or newer is required with the committed `Cargo.lock`. `cargo deny` needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) installed.
 4. **No secrets or personal data** in code, tests, fixtures, commit messages or the PR description. Use documentation placeholders such as `123456789012` and `example.com`.
 
 ## pre-commit hooks
