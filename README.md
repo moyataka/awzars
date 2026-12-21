@@ -847,6 +847,10 @@ Key bindings: `↑/↓/j/k` navigate, `a` add, `e`/`Enter` edit, `d` delete,
 `Tab`/`Shift+Tab` switch tabs, `Ctrl+S` save, `Ctrl+D` clear focused field,
 `Esc` cancel, `q` quit.
 
+Search: `/` filters the current tab's list to profiles whose name contains
+the typed text (case-insensitive). `Enter` keeps the filter while you edit,
+delete, clone or link from the filtered list; `Esc` clears it.
+
 Adding or renaming to an existing name is rejected. Existing awzars profile
 names are read-only because browser sessions, password locks, and AWS links
 belong to that name. To change one, clone the profile under a new name, set

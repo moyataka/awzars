@@ -139,7 +139,8 @@ src/
 │   └── manager/
 │       ├── mod.rs               # ConfigManager type, event loop, key/mouse routing
 │       ├── handlers.rs          # Per-mode key handlers + form save/refresh
-│       └── render.rs            # Widget construction (impl ConfigManager block)
+│       ├── render.rs            # Widget construction (impl ConfigManager block)
+│       └── search.rs            # `/` name filter; maps filtered rows to profiles
 └── util/
     ├── atomic_write.rs          # unique O_EXCL temp file (tempfile) → chmod → fsync → rename, used by all on-disk persistence
     └── perms.rs                 # enforce_perms_no_symlink: symlink-safe chmod helper
@@ -424,6 +425,7 @@ awzars login --allow-insecure-remote-chrome
 ### Key Bindings
 
 **Browse**: `↑/k` `↓/j` navigate, `a` add, `e`/`Enter` edit, `d` delete, `Tab`/`Shift+Tab` switch tabs, `q` quit
+**Search**: `/` filters the current tab's list by profile name (case-insensitive substring); type to narrow, `Backspace` edit, `↑/↓` move, `Enter` keep the filter and act on the filtered list, `Esc` clear it (in Browse, `Esc` clears an active filter and never quits; `q` or `Ctrl+C` quits). Each tab keeps its own filter
 **Edit/Add**: `↑/↓`/`Tab` move between fields, `Enter` start/confirm field edit, `Esc` cancel, `Ctrl+S` save, `Ctrl+D` clear focused field
 **Autocomplete**: `↑/↓` navigate suggestions, `Tab` accept — available for `credential_process` (awzars profile names) and `source_profile` (all non-assume-role AWS profile names, awzars-bound ones tagged `[awzars]`)
 

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `awzars completions <shell>` prints a completion script for bash, zsh, fish or PowerShell. The README shows how to install it for each shell (#120).
 - The AI-consent gate also recognises Codex, Cursor, Gemini CLI, Copilot and other coding agents, from the environment variables listed by the [`is-ai-agent`](https://crates.io/crates/is-ai-agent) crate (pinned at 0.10.0). Only the environment is read, and refusals name the variable, never its value. A profile with its own `lock_ai_markers` list still checks only that list.
 - The profile setting `allow_ai` (a TUI toggle) gives persistent AI consent across terminal sessions to profiles without a password lock, and is ignored while one is set. The TUI will not switch it on while it runs under an AI agent. It is turned off when a password lock is set or removed, when the TUI clones the profile, and when `configure` or the TUI changes its tenant, app or role. `login --azure-tenant`, `--azure-app` or `--role-arn` asks for consent again instead of using it.
+- The TUI config manager can search profiles: `/` filters the current tab's list to names containing the typed text, case-insensitively. `Enter` keeps the filter while you edit, delete, clone or link from the filtered list, and `Esc` clears it. The list title shows the filter and how many profiles match.
 
 ### Changed
 - `Cargo.toml` declares `rust-version = "1.94.1"`, the lowest toolchain that builds the locked dependency set (#165).
@@ -33,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Dates and times use `jiff` 1 instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543), so `deny.toml` no longer ignores that advisory. `credential-process` writes `Expiration` with a `Z` suffix instead of `+00:00`. Both are RFC 3339 UTC times, and expirations saved by earlier versions still load.
 
 ### Fixed
+- TUI forms no longer type a letter for Ctrl or Alt chords while a field is being edited. Ctrl+S now saves and Ctrl+D clears the field while editing, as the help says; before, they typed "s" and "d".
+- In TUI autocomplete (region, credential process, source profile), letters always type and `↑`/`↓` move the highlighted suggestion; before, `j`, `k` and `Tab` moved it. `Tab` now accepts the highlighted suggestion, as the hint says, and `Enter` keeps the text as typed instead of replacing it with the first suggestion.
+- Opening the Source Profile field in the TUI no longer clears it, so pressing Enter twice no longer replaced it with the first profile in the list. The field keeps its value and lists every profile with the current one highlighted.
+- TUI form fields draw the text cursor where `←`/`→`/`Home`/`End` put it, instead of always at the end of the value.
+- Choosing save at the TUI's "Unsaved changes" prompt when the form doesn't validate now returns to the form with the error shown, instead of leaving the prompt stuck on screen.
+- `Esc` in the TUI's profile lists no longer quits, so pressing it once more after leaving a form keeps the TUI open; the status line says to press `q`. `q` and `Ctrl+C` still quit.
 - `enroll-mcp --secret-file` refuses a directory that is a symlink or writable by group or others. The config update lock refuses anything but a regular file, never follows a symlink and is tightened to 0600; the TUI profile save takes it too (#164).
 - `~/.aws/config` is read only up to 1 MiB, like `config.toml`. A larger file shows no AWS profiles and a save refuses instead of rewriting it.
 - A decrypt that misses the cookie keystore cache reads the keychain in turn with encrypt, and a cached keystore without the needed key is refreshed (#158).

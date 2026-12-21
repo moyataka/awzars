@@ -1,7 +1,7 @@
 //! TUI config manager for awzars profiles with tab-based UI
 
 use super::aws_config::{load_aws_integration, AwsIntegrationData, AwsProfileEntry};
-use super::form::{AwsProfileForm, ProfileForm};
+use super::form::{AwsProfileForm, FormField, ProfileForm};
 use super::tui_error::TuiResultExt;
 use crate::config::Config;
 use crate::error::Result;
@@ -36,6 +36,8 @@ enum Tab {
 #[derive(Debug, Clone, PartialEq)]
 enum Mode {
     Browse,
+    /// Typing the active tab's search query (started with `/`).
+    Search,
     EditAwzars,
     AddAwzars,
     EditAws,
@@ -75,13 +77,17 @@ pub struct ConfigManager {
     active_tab: Tab,
     mode: Mode,
 
-    // Awzars tab state
+    // Awzars tab state. `awzars_selected` and `awzars_list_state` hold a
+    // row of the list as filtered by `awzars_query`, not an index into
+    // `profile_names`; see `search.rs`.
     profile_names: Vec<String>,
+    awzars_query: FormField,
     awzars_selected: usize,
     awzars_list_state: ListState,
     form: Option<ProfileForm>,
 
-    // AWS tab state
+    // AWS tab state (rows of the list filtered by `aws_query`)
+    aws_query: FormField,
     aws_selected: usize,
     aws_list_state: ListState,
     aws_form: Option<AwsProfileForm>,
@@ -139,9 +145,11 @@ impl ConfigManager {
             active_tab: Tab::Awzars,
             mode: Mode::Browse,
             profile_names,
+            awzars_query: search::new_query(),
             awzars_selected: 0,
             awzars_list_state,
             form: None,
+            aws_query: search::new_query(),
             aws_selected: 0,
             aws_list_state,
             aws_form: None,
@@ -281,7 +289,7 @@ impl ConfigManager {
     }
 
     fn handle_scroll(&mut self, delta: i32) {
-        if self.mode != Mode::Browse {
+        if !matches!(self.mode, Mode::Browse | Mode::Search) {
             return;
         }
         match self.active_tab {
@@ -291,11 +299,12 @@ impl ConfigManager {
     }
 
     fn handle_click(&mut self, col: u16, row: u16) -> Result<()> {
-        if self.mode != Mode::Browse {
+        if !matches!(self.mode, Mode::Browse | Mode::Search) {
             return Ok(());
         }
 
-        if rect_contains(self.layout_tab_bar, col, row) {
+        // While a query is typed, a click only selects a row of the list.
+        if self.mode == Mode::Browse && rect_contains(self.layout_tab_bar, col, row) {
             let mid = self.layout_tab_bar.x + self.layout_tab_bar.width / 2;
             let new_tab = if col < mid {
                 Tab::Awzars
@@ -312,24 +321,11 @@ impl ConfigManager {
             let last_item_row = list_area.y + list_area.height.saturating_sub(1);
             if row >= first_item_row && row < last_item_row {
                 let visible_offset = (row - first_item_row) as usize;
-                match self.active_tab {
-                    Tab::Awzars => {
-                        let offset = self.awzars_list_state.offset();
-                        let idx = offset + visible_offset;
-                        if idx < self.profile_names.len() {
-                            self.awzars_selected = idx;
-                            self.awzars_list_state.select(Some(idx));
-                        }
-                    }
-                    Tab::AwsConfig => {
-                        let offset = self.aws_list_state.offset();
-                        let idx = offset + visible_offset;
-                        if idx < self.aws_profiles.len() {
-                            self.aws_selected = idx;
-                            self.aws_list_state.select(Some(idx));
-                        }
-                    }
-                }
+                let offset = match self.active_tab {
+                    Tab::Awzars => self.awzars_list_state.offset(),
+                    Tab::AwsConfig => self.aws_list_state.offset(),
+                };
+                self.select_visible_row(offset + visible_offset);
             }
         }
 
@@ -339,6 +335,7 @@ impl ConfigManager {
     fn handle_key(&mut self, mods: KeyModifiers, code: KeyCode) -> Result<()> {
         match &self.mode {
             Mode::Browse => self.handle_browse(mods, code),
+            Mode::Search => self.handle_search(mods, code),
             Mode::EditAwzars | Mode::AddAwzars => self.handle_awzars_form(mods, code),
             Mode::EditAws | Mode::AddAws => self.handle_aws_form(mods, code),
             Mode::DeleteConfirm { .. } => self.handle_delete_confirm(code),
@@ -358,6 +355,7 @@ impl ConfigManager {
 
 mod handlers;
 mod render;
+mod search;
 
 /// Status line after the TUI's set-password flow, with the reload error (if
 /// the config could not be reloaded afterwards) added to it.

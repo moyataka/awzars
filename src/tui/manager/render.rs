@@ -108,9 +108,20 @@ impl ConfigManager {
     }
 
     fn render_awzars_list(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let items: Vec<ListItem> = self
-            .profile_names
+        let visible = self.awzars_visible();
+        let title = list_title(
+            " awzars Profiles",
+            &self.awzars_query,
+            visible.len(),
+            self.profile_names.len(),
+        );
+        if visible.is_empty() && !self.awzars_query.value.is_empty() {
+            render_no_matches(f, area, title, &self.awzars_query.value);
+            return;
+        }
+        let items: Vec<ListItem> = visible
             .iter()
+            .map(|&index| &self.profile_names[index])
             .map(|name| {
                 let aws_count = self.aws_data.for_awzars_profile(name).len();
                 let suffix = if aws_count > 0 {
@@ -138,11 +149,7 @@ impl ConfigManager {
             .collect();
 
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" awzars Profiles ({}) ", self.profile_names.len())),
-            )
+            .block(Block::default().borders(Borders::ALL).title(title))
             .highlight_style(
                 Style::default()
                     .bg(Color::DarkGray)
@@ -154,7 +161,7 @@ impl ConfigManager {
     }
 
     fn render_awzars_details(&self, f: &mut ratatui::Frame, area: Rect) {
-        let name = self.profile_names.get(self.awzars_selected);
+        let name = self.selected_awzars_name();
         let profile = name.and_then(|n| self.config.profiles.get(n));
 
         let lines = if let (Some(name), Some(profile)) = (name, profile) {
@@ -202,6 +209,8 @@ impl ConfigManager {
                 ));
             }
             lines
+        } else if !self.awzars_query.value.is_empty() {
+            no_match_details()
         } else {
             vec![
                 Line::from(""),
@@ -258,7 +267,7 @@ impl ConfigManager {
                 Style::default().fg(Color::White)
             };
             let display_value = if field.editing {
-                format!("{}│", field.value)
+                with_cursor(field)
             } else {
                 field.value.clone()
             };
@@ -340,9 +349,25 @@ impl ConfigManager {
     }
 
     fn render_aws_list(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let items: Vec<ListItem> = self
-            .aws_profiles
+        let visible = self.aws_visible();
+        let mut title = list_title(
+            " AWS Profiles",
+            &self.aws_query,
+            visible.len(),
+            self.aws_profiles.len(),
+        );
+        if let Some(path) =
+            crate::tui::aws_config::resolve_aws_config_path(self.config.aws_config_path.as_deref())
+        {
+            title = format!("{}— {} ", title, path.display());
+        }
+        if visible.is_empty() && !self.aws_query.value.is_empty() {
+            render_no_matches(f, area, title, &self.aws_query.value);
+            return;
+        }
+        let items: Vec<ListItem> = visible
             .iter()
+            .map(|&index| &self.aws_profiles[index])
             .map(|entry| {
                 if entry.is_assume_role() {
                     // Assume-role profile: ↗ name → source
@@ -374,19 +399,7 @@ impl ConfigManager {
             .collect();
 
         let list = List::new(items)
-            .block({
-                let title = match crate::tui::aws_config::resolve_aws_config_path(
-                    self.config.aws_config_path.as_deref(),
-                ) {
-                    Some(path) => format!(
-                        " AWS Profiles ({}) — {} ",
-                        self.aws_profiles.len(),
-                        path.display()
-                    ),
-                    None => format!(" AWS Profiles ({}) ", self.aws_profiles.len()),
-                };
-                Block::default().borders(Borders::ALL).title(title)
-            })
+            .block(Block::default().borders(Borders::ALL).title(title))
             .highlight_style(
                 Style::default()
                     .bg(Color::DarkGray)
@@ -398,7 +411,7 @@ impl ConfigManager {
     }
 
     fn render_aws_details(&self, f: &mut ratatui::Frame, area: Rect) {
-        let entry = self.aws_profiles.get(self.aws_selected);
+        let entry = self.selected_aws_entry();
 
         let lines = if let Some(entry) = entry {
             let mut lines = vec![
@@ -465,6 +478,8 @@ impl ConfigManager {
             }
 
             lines
+        } else if !self.aws_query.value.is_empty() {
+            no_match_details()
         } else {
             vec![
                 Line::from(""),
@@ -526,7 +541,7 @@ impl ConfigManager {
                 Style::default().fg(Color::White)
             };
             let display_value = if field.editing {
-                format!("{}│", field.value)
+                with_cursor(field)
             } else {
                 field.value.clone()
             };
@@ -756,10 +771,13 @@ impl ConfigManager {
             (_, Mode::DeleteConfirm { .. }) => "[y] confirm delete  [any other] cancel",
             (_, Mode::UnsavedConfirm { .. }) => "[y] save  [n] discard  [Esc] continue editing",
             (Tab::Awzars, Mode::Browse) => {
-                "[a]dd  [c]lone  [e]dit  [d]elete  [Tab] switch  [?]help  [q]uit"
+                "[a]dd  [c]lone  [e]dit  [d]elete  [/]search  [Tab] switch  [?]help  [q]uit"
             }
             (Tab::AwsConfig, Mode::Browse) => {
-                "[a]dd  [e]dit  [d]elete  [l]ink  [Tab] switch  [?]help  [q]uit"
+                "[a]dd  [e]dit  [d]elete  [l]ink  [/]search  [Tab] switch  [?]help  [q]uit"
+            }
+            (_, Mode::Search) => {
+                "Type to filter  [↑/↓] navigate  [Enter] keep filter  [Esc] clear filter"
             }
             (_, Mode::EditAwzars | Mode::AddAwzars) => {
                 "[↑/↓] fields  [Enter] edit  [Space] toggle  [Ctrl+S] save  [Esc] cancel"
@@ -784,8 +802,16 @@ impl ConfigManager {
             None => Span::raw(""),
         };
 
+        // The query being typed, in full: the list title may be cut short.
+        let prompt = if self.mode == Mode::Search {
+            format!("/{}│  ", self.active_query().value)
+        } else {
+            String::new()
+        };
+
         let bar = Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {}", left), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {}", prompt), Style::default().fg(Color::Yellow)),
+            Span::styled(left, Style::default().fg(Color::DarkGray)),
             Span::raw("  "),
             right,
         ]));
@@ -812,7 +838,8 @@ impl ConfigManager {
             )),
             Line::from("    Tab / 1 / 2    Switch tabs"),
             Line::from("    ↑/k  ↓/j        Navigate list"),
-            Line::from("    q / Esc         Quit"),
+            Line::from("    /               Search profile names (Enter keep, Esc clear)"),
+            Line::from("    q / Ctrl+C      Quit (Esc does not quit)"),
             Line::from(""),
             Line::from(Span::styled(
                 "  Tab 1 — awzars Profiles:",
@@ -821,7 +848,7 @@ impl ConfigManager {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from("    a / c / e / d   Add / Clone / Edit / Delete"),
-            Line::from("    Ctrl+S          Save form"),
+            Line::from("    Ctrl+S          Save form (also while editing a field)"),
             Line::from("    Esc             Cancel"),
             Line::from(""),
             Line::from(Span::styled(
@@ -843,8 +870,8 @@ impl ConfigManager {
             )),
             Line::from("    ←/→  Home/End   Move cursor"),
             Line::from("    Backspace/Del   Delete character"),
-            Line::from("    Ctrl+D          Clear field (navigation mode)"),
-            Line::from("    Ctrl+U          Clear field (editing mode)"),
+            Line::from("    Ctrl+D          Clear field"),
+            Line::from("    Ctrl+U          Clear field (while editing)"),
             Line::from("    Enter           Confirm edit"),
             Line::from("    Esc             Cancel edit"),
             Line::from(""),
@@ -866,6 +893,65 @@ impl ConfigManager {
 }
 
 // ---- Helpers ----
+
+/// A field being edited, with the cursor drawn at the insertion point.
+/// `cursor_pos` is a byte offset kept on a character boundary; anything
+/// else draws the cursor at the end rather than splitting a character.
+pub(super) fn with_cursor(field: &crate::tui::form::FormField) -> String {
+    let value = &field.value;
+    let at = if value.is_char_boundary(field.cursor_pos) {
+        field.cursor_pos
+    } else {
+        value.len()
+    };
+    format!("{}│{}", &value[..at], &value[at..])
+}
+
+/// List title: ` awzars Profiles (15) `, or while a search is typed or a
+/// filter is on, the short ` awzars (filter: prod) 3/15 `, so the query
+/// still fits the narrow list panel.
+fn list_title(
+    label: &str,
+    query: &crate::tui::form::FormField,
+    shown: usize,
+    total: usize,
+) -> String {
+    let short = label.trim_end_matches(" Profiles");
+    if query.editing {
+        format!("{} (filter: {}│) {}/{} ", short, query.value, shown, total)
+    } else if !query.value.is_empty() {
+        format!("{} (filter: {}) {}/{} ", short, query.value, shown, total)
+    } else {
+        format!("{} ({}) ", label, total)
+    }
+}
+
+/// The list area when the filter matches no profile.
+fn render_no_matches(f: &mut ratatui::Frame, area: Rect, title: String, query: &str) {
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  No profiles match '{}'", query),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(Span::styled(
+            "  Esc clears the filter",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let widget = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+    f.render_widget(widget, area);
+}
+
+fn no_match_details() -> Vec<Line<'static>> {
+    vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  No profile matches the filter.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]
+}
 
 fn format_lock(locked: bool, ttl_hours: Option<u64>) -> String {
     if !locked {

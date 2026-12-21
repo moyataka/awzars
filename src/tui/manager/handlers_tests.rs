@@ -656,3 +656,833 @@ fn allow_ai_cannot_be_switched_on_from_a_tui_running_under_an_ai_agent() {
     assert_eq!(level, StatusLevel::Success, "{message}");
     assert!(Config::load().unwrap().profiles["granted"].allow_ai);
 }
+
+// ---- Profile search ----
+
+/// Sorted: alpha-dev, beta-prod, delta, gamma-PROD, omega-prod. The
+/// matches for "prod" sit at full-list indices 1, 3 and 4, so a row of the
+/// filtered list differs from the index into the full list.
+const SEARCH_AWZARS: [&str; 5] = [
+    "gamma-PROD",
+    "alpha-dev",
+    "omega-prod",
+    "delta",
+    "beta-prod",
+];
+
+/// AWS profiles in file order; the "prod" matches are at indices 1, 3, 4.
+const SEARCH_AWS: &str = "[profile dev]\nregion = us-east-1\n\n\
+    [profile prod-a]\nregion = us-east-1\ncredential_process = awzars credential-process --profile beta-prod\n\n\
+    [profile stage]\nregion = us-east-1\ncredential_process = awzars credential-process --profile delta\n\n\
+    [profile PROD-b]\nregion = us-east-1\ncredential_process = awzars credential-process --profile gamma-PROD\n\n\
+    [profile prod-c]\nregion = us-east-1\ncredential_process = awzars credential-process --profile omega-prod\n";
+
+fn search_manager(aws: &str) -> (tempfile::TempDir, std::path::PathBuf, ConfigManager) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config");
+    std::fs::write(&path, aws).unwrap();
+    let mut config = Config {
+        aws_config_path: Some(path.to_string_lossy().into()),
+        ..Default::default()
+    };
+    for name in SEARCH_AWZARS {
+        config.set_profile(name, tui_profile());
+    }
+    let manager = ConfigManager::new(config).unwrap();
+    (directory, path, manager)
+}
+
+fn press(manager: &mut ConfigManager, code: KeyCode) -> Result<()> {
+    manager.handle_key(KeyModifiers::NONE, code)
+}
+
+fn type_text(manager: &mut ConfigManager, text: &str) {
+    for character in text.chars() {
+        press(manager, KeyCode::Char(character)).unwrap();
+    }
+}
+
+fn search(manager: &mut ConfigManager, query: &str) {
+    press(manager, KeyCode::Char('/')).unwrap();
+    type_text(manager, query);
+}
+
+fn visible_awzars(manager: &ConfigManager) -> Vec<&str> {
+    manager
+        .awzars_visible()
+        .into_iter()
+        .map(|index| manager.profile_names[index].as_str())
+        .collect()
+}
+
+fn visible_aws(manager: &ConfigManager) -> Vec<&str> {
+    manager
+        .aws_visible()
+        .into_iter()
+        .map(|index| manager.aws_profiles[index].name.as_str())
+        .collect()
+}
+
+fn selected_awzars(manager: &ConfigManager) -> Option<&str> {
+    manager.selected_awzars_name().map(String::as_str)
+}
+
+fn selected_aws(manager: &ConfigManager) -> Option<&str> {
+    manager
+        .selected_aws_entry()
+        .map(|entry| entry.name.as_str())
+}
+
+/// Draws one frame (which also records the layout used for mouse
+/// hit-testing) and returns the screen as text, one line per row.
+fn draw(manager: &mut ConfigManager) -> String {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|frame| manager.render(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let width = buffer.area.width as usize;
+    buffer
+        .content
+        .chunks(width)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn name_match_is_a_case_insensitive_unicode_substring() {
+    use super::super::search::name_matches;
+    assert!(name_matches("Team-PROD-eu", "prod"));
+    assert!(name_matches("team-prod", "PROD"));
+    assert!(name_matches("ÉTÉ-prod", "été"));
+    assert!(name_matches("ทีม-prod", "ทีม"));
+    assert!(name_matches("anything", ""));
+    assert!(!name_matches("staging", "prod"));
+}
+
+#[test]
+fn search_filters_both_lists_case_insensitively() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    search(&mut manager, "PrOd");
+    assert_eq!(manager.mode, Mode::Search);
+    assert_eq!(
+        visible_awzars(&manager),
+        ["beta-prod", "gamma-PROD", "omega-prod"]
+    );
+    assert_eq!(selected_awzars(&manager), Some("beta-prod"));
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(visible_awzars(&manager).len(), 3);
+
+    // The AWS tab has its own query.
+    press(&mut manager, KeyCode::Char('2')).unwrap();
+    assert_eq!(visible_aws(&manager).len(), 5);
+    search(&mut manager, "PROD-");
+    assert_eq!(visible_aws(&manager), ["prod-a", "PROD-b", "prod-c"]);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Char('1')).unwrap();
+    assert_eq!(visible_awzars(&manager).len(), 3);
+
+    // Backspace widens the filter again, one character at a time.
+    press(&mut manager, KeyCode::Char('/')).unwrap();
+    for _ in 0.."PrOd".len() {
+        press(&mut manager, KeyCode::Backspace).unwrap();
+    }
+    assert_eq!(visible_awzars(&manager).len(), 5);
+}
+
+#[test]
+fn filtered_list_title_shows_the_query_and_counts() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    assert!(draw(&mut manager).contains(" awzars Profiles (5) "));
+    search(&mut manager, "prod");
+    let screen = draw(&mut manager);
+    assert!(screen.contains(" awzars (filter: prod│) 3/5 "), "{screen}");
+    assert!(screen.contains(" /prod│  Type to filter"), "{screen}");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    let screen = draw(&mut manager);
+    assert!(screen.contains(" awzars (filter: prod) 3/5 "), "{screen}");
+    assert!(screen.contains("[/]search"), "{screen}");
+    assert!(!screen.contains("alpha-dev"), "{screen}");
+    assert!(screen.contains("omega-prod"), "{screen}");
+}
+
+#[test]
+fn no_matches_selects_nothing_and_every_action_is_a_no_op() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    search(&mut manager, "zzz");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert!(visible_awzars(&manager).is_empty());
+    assert_eq!(manager.awzars_list_state.selected(), None);
+    assert_eq!(selected_awzars(&manager), None);
+    let screen = draw(&mut manager);
+    assert!(screen.contains(" awzars (filter: zzz) 0/5 "), "{screen}");
+    assert!(screen.contains("No profiles match 'zzz'"), "{screen}");
+    assert!(
+        screen.contains("No profile matches the filter."),
+        "{screen}"
+    );
+
+    for key in ['e', 'd', 'c'] {
+        press(&mut manager, KeyCode::Char(key)).unwrap();
+        assert_eq!(manager.mode, Mode::Browse, "{key}");
+        assert!(manager.form.is_none(), "{key}");
+    }
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+
+    press(&mut manager, KeyCode::Char('2')).unwrap();
+    search(&mut manager, "zzz");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    for key in ['e', 'd', 'l'] {
+        press(&mut manager, KeyCode::Char(key)).unwrap();
+        assert_eq!(manager.mode, Mode::Browse, "{key}");
+        assert!(manager.aws_form.is_none(), "{key}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SEARCH_AWS);
+}
+
+#[test]
+fn keys_typed_into_the_search_box_never_act() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    for tab in ['1', '2'] {
+        press(&mut manager, KeyCode::Char(tab)).unwrap();
+        search(&mut manager, "dqeacl?/jk12");
+        press(&mut manager, KeyCode::Tab).unwrap();
+        assert_eq!(manager.mode, Mode::Search);
+        assert!(!manager.show_help);
+        assert!(manager.form.is_none() && manager.aws_form.is_none());
+        assert_eq!(manager.active_query().value, "dqeacl?/jk12");
+        let expected_tab = if tab == '1' {
+            Tab::Awzars
+        } else {
+            Tab::AwsConfig
+        };
+        assert_eq!(manager.active_tab, expected_tab);
+        press(&mut manager, KeyCode::Esc).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SEARCH_AWS);
+
+    // Shifted letters are typed; Ctrl+C still quits.
+    search(&mut manager, "");
+    manager
+        .handle_key(KeyModifiers::SHIFT, KeyCode::Char('P'))
+        .unwrap();
+    assert_eq!(manager.active_query().value, "P");
+    // Control and Alt chords are not typed; Ctrl+U clears the query.
+    for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        manager.handle_key(mods, KeyCode::Char('s')).unwrap();
+    }
+    assert_eq!(manager.active_query().value, "P");
+    manager
+        .handle_key(KeyModifiers::CONTROL, KeyCode::Char('u'))
+        .unwrap();
+    assert_eq!(manager.active_query().value, "");
+    assert!(matches!(
+        manager.handle_key(KeyModifiers::CONTROL, KeyCode::Char('c')),
+        Err(AwzarsError::UserQuit)
+    ));
+}
+
+#[test]
+fn esc_clears_the_filter_and_keeps_the_selected_profile() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    search(&mut manager, "prod");
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    assert_eq!(selected_awzars(&manager), Some("omega-prod"));
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(manager.awzars_query.value, "");
+    assert_eq!(visible_awzars(&manager).len(), 5);
+    assert_eq!(selected_awzars(&manager), Some("omega-prod"));
+    assert_eq!(manager.awzars_list_state.selected(), Some(4));
+
+    // After Enter the filter stays; in Browse Esc clears it.
+    search(&mut manager, "beta");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(visible_awzars(&manager), ["beta-prod"]);
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(visible_awzars(&manager).len(), 5);
+    assert_eq!(selected_awzars(&manager), Some("beta-prod"));
+}
+
+#[test]
+fn esc_in_browse_never_quits_and_q_does() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    // Leaving a form with Esc and pressing it once more stays in the TUI.
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    for tab in ['1', '2'] {
+        press(&mut manager, KeyCode::Char(tab)).unwrap();
+        press(&mut manager, KeyCode::Esc).unwrap();
+        press(&mut manager, KeyCode::Esc).unwrap();
+        assert_eq!(manager.mode, Mode::Browse);
+        assert_eq!(
+            manager.status,
+            Some((StatusLevel::Info, "Press q to quit".to_string()))
+        );
+    }
+    assert!(matches!(
+        manager.handle_key(KeyModifiers::CONTROL, KeyCode::Char('c')),
+        Err(AwzarsError::UserQuit)
+    ));
+    assert!(matches!(
+        press(&mut manager, KeyCode::Char('q')),
+        Err(AwzarsError::UserQuit)
+    ));
+}
+
+#[test]
+fn narrowing_keeps_the_selected_profile_while_it_still_matches() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    search(&mut manager, "a");
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    assert_eq!(selected_awzars(&manager), Some("delta"));
+    type_text(&mut manager, "-");
+    // "delta" no longer matches "a-": the first match is selected.
+    assert_eq!(
+        visible_awzars(&manager),
+        ["alpha-dev", "beta-prod", "gamma-PROD", "omega-prod"]
+    );
+    assert_eq!(selected_awzars(&manager), Some("alpha-dev"));
+    press(&mut manager, KeyCode::Down).unwrap();
+    type_text(&mut manager, "p");
+    assert_eq!(selected_awzars(&manager), Some("beta-prod"));
+}
+
+#[test]
+fn awzars_actions_from_a_filtered_list_target_the_visible_profile() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    search(&mut manager, "prod");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    // Row 1 of the filtered list; row 1 of the full list is "beta-prod".
+    assert_eq!(manager.awzars_selected, 1);
+    assert_eq!(selected_awzars(&manager), Some("gamma-PROD"));
+    assert!(draw(&mut manager).contains("Profile: gamma-PROD"));
+
+    press(&mut manager, KeyCode::Char('d')).unwrap();
+    assert_eq!(
+        manager.mode,
+        Mode::DeleteConfirm {
+            target: "gamma-PROD".into(),
+            is_awzars: true
+        }
+    );
+    press(&mut manager, KeyCode::Char('n')).unwrap();
+
+    for key in [KeyCode::Char('e'), KeyCode::Enter] {
+        press(&mut manager, key).unwrap();
+        assert_eq!(manager.mode, Mode::EditAwzars);
+        let form = manager.form.as_ref().unwrap();
+        assert_eq!(form.original_name.as_deref(), Some("gamma-PROD"));
+        press(&mut manager, KeyCode::Esc).unwrap();
+        assert_eq!(manager.mode, Mode::Browse);
+    }
+
+    press(&mut manager, KeyCode::Char('c')).unwrap();
+    assert_eq!(manager.mode, Mode::AddAwzars);
+    let (level, message) = manager.status.clone().unwrap();
+    assert_eq!(level, StatusLevel::Info);
+    assert!(message.contains("'gamma-PROD'"), "{message}");
+}
+
+#[test]
+fn aws_actions_from_a_filtered_list_target_the_visible_profile() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('2')).unwrap();
+    search(&mut manager, "prod");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    assert_eq!(manager.aws_selected, 1);
+    assert_eq!(selected_aws(&manager), Some("PROD-b"));
+    assert!(draw(&mut manager).contains("Profile: PROD-b"));
+
+    press(&mut manager, KeyCode::Char('d')).unwrap();
+    assert_eq!(
+        manager.mode,
+        Mode::DeleteConfirm {
+            target: "PROD-b".into(),
+            is_awzars: false
+        }
+    );
+    press(&mut manager, KeyCode::Char('n')).unwrap();
+
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    assert_eq!(manager.mode, Mode::EditAws);
+    let mut form = manager.aws_form.take().unwrap();
+    assert_eq!(form.original_name.as_deref(), Some("PROD-b"));
+    form.fields[1].value = "eu-central-1".into();
+    manager.aws_form = Some(form);
+    manager.save_aws_form();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        saved,
+        SEARCH_AWS.replacen(
+            "[profile PROD-b]\nregion = us-east-1",
+            "[profile PROD-b]\nregion = eu-central-1",
+            1
+        )
+    );
+    // The filter and the selection survive the save.
+    assert_eq!(visible_aws(&manager), ["prod-a", "PROD-b", "prod-c"]);
+    assert_eq!(selected_aws(&manager), Some("PROD-b"));
+
+    // Linking rewrites the selected profile, not row 1 of the full list.
+    press(&mut manager, KeyCode::Char('l')).unwrap();
+    assert_eq!(manager.mode, Mode::LinkPicker);
+    manager.link_picker_selected = 0; // alpha-dev
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        saved.replacen("--profile gamma-PROD", "--profile alpha-dev", 1)
+    );
+    assert_eq!(selected_aws(&manager), Some("PROD-b"));
+}
+
+#[test]
+fn aws_delete_from_a_filtered_list_keeps_the_filter_and_a_valid_selection() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('2')).unwrap();
+    search(&mut manager, "prod");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    assert_eq!(selected_aws(&manager), Some("prod-c"));
+
+    // Deleting the last match selects the match above it.
+    press(&mut manager, KeyCode::Char('d')).unwrap();
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!file.contains("[profile prod-c]"), "{file}");
+    for kept in ["dev", "prod-a", "stage", "PROD-b"] {
+        assert!(file.contains(&format!("[profile {kept}]")), "{file}");
+    }
+    assert_eq!(manager.aws_query.value, "prod");
+    assert_eq!(visible_aws(&manager), ["prod-a", "PROD-b"]);
+    assert_eq!(selected_aws(&manager), Some("PROD-b"));
+
+    // Deleting the first match selects the one that moves up.
+    press(&mut manager, KeyCode::Up).unwrap();
+    press(&mut manager, KeyCode::Char('d')).unwrap();
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(selected_aws(&manager), Some("PROD-b"));
+
+    // Deleting the only match leaves an empty filtered list, nothing selected.
+    press(&mut manager, KeyCode::Char('d')).unwrap();
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert!(visible_aws(&manager).is_empty());
+    assert_eq!(manager.aws_list_state.selected(), None);
+    assert_eq!(selected_aws(&manager), None);
+    assert_eq!(visible_aws(&manager).len(), 0);
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(visible_aws(&manager), ["dev", "stage"]);
+    assert!(selected_aws(&manager).is_some());
+}
+
+#[test]
+fn aws_add_hidden_by_the_filter_says_so_and_keeps_the_selection() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('2')).unwrap();
+    search(&mut manager, "prod");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    let mut form = AwsProfileForm::new_empty(vec![], vec![]);
+    form.fields[0].value = "qa".into();
+    manager.aws_form = Some(form);
+    manager.save_aws_form();
+    let (level, message) = manager.status.clone().unwrap();
+    assert_eq!(level, StatusLevel::Success);
+    assert!(message.contains("hidden by the filter 'prod'"), "{message}");
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("[profile qa]"));
+    assert_eq!(selected_aws(&manager), Some("PROD-b"));
+}
+
+#[test]
+fn mouse_click_and_scroll_select_rows_of_the_filtered_list() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    for tab in ['1', '2'] {
+        press(&mut manager, KeyCode::Char(tab)).unwrap();
+        search(&mut manager, "prod");
+        draw(&mut manager);
+        let panel = manager.layout_left_panel;
+        let click = |row| {
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                panel.x + 2,
+                panel.y + 1 + row,
+            )
+        };
+        // Third visible row, both while typing and after Enter.
+        manager.handle_mouse(click(2)).unwrap();
+        let expected = if tab == '1' { "omega-prod" } else { "prod-c" };
+        let selected = |manager: &ConfigManager| {
+            if tab == '1' {
+                selected_awzars(manager).map(str::to_string)
+            } else {
+                selected_aws(manager).map(str::to_string)
+            }
+        };
+        assert_eq!(selected(&manager).as_deref(), Some(expected));
+        assert!(draw(&mut manager).contains(&format!("Profile: {expected}")));
+        press(&mut manager, KeyCode::Enter).unwrap();
+        manager.handle_mouse(click(0)).unwrap();
+        let first = if tab == '1' { "beta-prod" } else { "prod-a" };
+        assert_eq!(selected(&manager).as_deref(), Some(first));
+        // Rows below the last match select nothing new.
+        manager.handle_mouse(click(3)).unwrap();
+        assert_eq!(selected(&manager).as_deref(), Some(first));
+        // Scrolling stops at the last match.
+        for _ in 0..5 {
+            manager
+                .handle_mouse(mouse(MouseEventKind::ScrollDown, panel.x + 2, panel.y + 2))
+                .unwrap();
+        }
+        assert_eq!(selected(&manager).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn awzars_delete_from_a_filtered_list_removes_the_visible_profile() {
+    use crate::storage::keyring::test_keychain;
+    const TEST_DIRECTORY: &str = "AWZARS_TUI_FILTERED_DELETE_TEST";
+    let Ok(directory) = std::env::var(TEST_DIRECTORY) else {
+        return run_in_child(
+            "awzars_delete_from_a_filtered_list_removes_the_visible_profile",
+            TEST_DIRECTORY,
+        );
+    };
+    crate::config::set_config_dir_override(&directory).unwrap();
+    test_keychain::install();
+    let mut config = tui_config(&directory);
+    for name in SEARCH_AWZARS {
+        config.set_profile(name, tui_profile());
+    }
+    config.save().unwrap();
+    let mut manager = ConfigManager::new(Config::load().unwrap()).unwrap();
+
+    search(&mut manager, "prod");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    // Last match; row 2 of the full list is "delta".
+    assert_eq!(selected_awzars(&manager), Some("omega-prod"));
+    press(&mut manager, KeyCode::Char('d')).unwrap();
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    let saved = Config::load().unwrap();
+    assert!(!saved.profiles.contains_key("omega-prod"));
+    for kept in ["alpha-dev", "beta-prod", "delta", "gamma-PROD"] {
+        assert!(saved.profiles.contains_key(kept), "{kept}");
+    }
+    assert_eq!(manager.awzars_query.value, "prod");
+    assert_eq!(visible_awzars(&manager), ["beta-prod", "gamma-PROD"]);
+    assert_eq!(selected_awzars(&manager), Some("gamma-PROD"));
+
+    // Edit from the filtered list saves the visible profile and keeps the
+    // filter and the selection.
+    press(&mut manager, KeyCode::Up).unwrap();
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    let mut form = manager.form.take().unwrap();
+    assert_eq!(form.original_name.as_deref(), Some("beta-prod"));
+    form.fields[5].value = "eu-west-1".into();
+    manager.form = Some(form);
+    manager.save_awzars_form();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    let saved = Config::load().unwrap();
+    assert_eq!(
+        saved.profiles["beta-prod"].region.as_deref(),
+        Some("eu-west-1")
+    );
+    assert_eq!(saved.profiles["delta"].region, None);
+    assert_eq!(selected_awzars(&manager), Some("beta-prod"));
+    assert_eq!(visible_awzars(&manager), ["beta-prod", "gamma-PROD"]);
+}
+
+// ---- Form editing keys ----
+
+/// Opens the edit form of the AWS profile `name` and focuses `field`.
+fn edit_aws_field(manager: &mut ConfigManager, name: &str, field: usize) {
+    press(manager, KeyCode::Char('2')).unwrap();
+    let row = visible_aws(manager)
+        .iter()
+        .position(|n| *n == name)
+        .unwrap();
+    manager.select_visible_row(row);
+    press(manager, KeyCode::Char('e')).unwrap();
+    assert_eq!(manager.mode, Mode::EditAws);
+    let form = manager.aws_form.as_mut().unwrap();
+    form.focused = form
+        .visible_field_indices()
+        .iter()
+        .position(|&index| index == field)
+        .unwrap();
+}
+
+fn aws_field(manager: &ConfigManager, field: usize) -> &str {
+    &manager.aws_form.as_ref().unwrap().fields[field].value
+}
+
+fn ctrl(manager: &mut ConfigManager, c: char) -> Result<()> {
+    manager.handle_key(KeyModifiers::CONTROL, KeyCode::Char(c))
+}
+
+#[test]
+fn ctrl_s_and_ctrl_d_work_while_an_aws_field_is_edited() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    edit_aws_field(&mut manager, "dev", 1);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    ctrl(&mut manager, 'd').unwrap();
+    assert_eq!(aws_field(&manager, 1), "");
+    assert!(manager.aws_form.as_ref().unwrap().is_editing());
+    type_text(&mut manager, "ap-south-1");
+    for mods in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        manager.handle_key(mods, KeyCode::Char('x')).unwrap();
+    }
+    assert_eq!(aws_field(&manager, 1), "ap-south-1");
+    ctrl(&mut manager, 's').unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        SEARCH_AWS.replacen("region = us-east-1", "region = ap-south-1", 1)
+    );
+}
+
+#[test]
+fn ctrl_s_while_an_awzars_field_is_edited_saves_the_form() {
+    const TEST_DIRECTORY: &str = "AWZARS_TUI_CTRL_S_EDITING_TEST";
+    let Ok(directory) = std::env::var(TEST_DIRECTORY) else {
+        return run_in_child(
+            "ctrl_s_while_an_awzars_field_is_edited_saves_the_form",
+            TEST_DIRECTORY,
+        );
+    };
+    crate::config::set_config_dir_override(&directory).unwrap();
+    let mut config = tui_config(&directory);
+    config.set_profile("dev", tui_profile());
+    config.save().unwrap();
+    let mut manager = ConfigManager::new(Config::load().unwrap()).unwrap();
+
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    manager.form.as_mut().unwrap().focused = 5; // Region
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "eu-west-1");
+    ctrl(&mut manager, 'd').unwrap();
+    assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "");
+    type_text(&mut manager, "eu-west-2");
+    ctrl(&mut manager, 's').unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    assert_eq!(
+        Config::load().unwrap().profiles["dev"].region.as_deref(),
+        Some("eu-west-2")
+    );
+}
+
+#[test]
+fn autocomplete_letters_type_arrows_move_and_tab_accepts() {
+    use crate::tui::form::{AWS_IDX_CRED_PROC, AWS_IDX_REGION};
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    edit_aws_field(&mut manager, "dev", AWS_IDX_CRED_PROC);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "awzars credential-process --profile ");
+    let form = manager.aws_form.as_ref().unwrap();
+    assert!(form.has_suggestions());
+    // j and k type while suggestions are shown.
+    type_text(&mut manager, "jk");
+    assert_eq!(
+        aws_field(&manager, AWS_IDX_CRED_PROC),
+        "awzars credential-process --profile jk"
+    );
+    press(&mut manager, KeyCode::Backspace).unwrap();
+    press(&mut manager, KeyCode::Backspace).unwrap();
+    assert!(manager.aws_form.as_ref().unwrap().has_suggestions());
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Up).unwrap();
+    // Tab accepts the highlighted (second) suggestion and ends the edit.
+    press(&mut manager, KeyCode::Tab).unwrap();
+    let form = manager.aws_form.as_ref().unwrap();
+    assert!(!form.is_editing());
+    assert_eq!(
+        form.fields[AWS_IDX_CRED_PROC].value,
+        "awzars credential-process --profile beta-prod"
+    );
+
+    // Enter keeps what was typed even while suggestions are shown.
+    edit_aws_field(&mut manager, "dev", AWS_IDX_REGION);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    ctrl(&mut manager, 'u').unwrap();
+    type_text(&mut manager, "eu-");
+    assert!(manager.aws_form.as_ref().unwrap().has_region_suggestions());
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert!(!manager.aws_form.as_ref().unwrap().is_editing());
+    assert_eq!(aws_field(&manager, AWS_IDX_REGION), "eu-");
+
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    let second = manager.aws_form.as_ref().unwrap().region_suggestions[1];
+    press(&mut manager, KeyCode::Tab).unwrap();
+    assert_eq!(aws_field(&manager, AWS_IDX_REGION), second);
+}
+
+#[test]
+fn awzars_region_autocomplete_types_letters_and_tab_accepts() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    manager.form.as_mut().unwrap().focused = 5; // Region
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "ap-");
+    assert!(manager.form.as_ref().unwrap().has_region_suggestions());
+    type_text(&mut manager, "k");
+    assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "ap-k");
+    press(&mut manager, KeyCode::Backspace).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    let second = manager.form.as_ref().unwrap().region_suggestions[1];
+    press(&mut manager, KeyCode::Tab).unwrap();
+    let form = manager.form.as_ref().unwrap();
+    assert!(!form.is_editing());
+    assert_eq!(form.fields[5].value, second);
+
+    press(&mut manager, KeyCode::Enter).unwrap();
+    ctrl(&mut manager, 'u').unwrap();
+    type_text(&mut manager, "us-");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "us-");
+}
+
+#[test]
+fn opening_source_profile_keeps_its_value() {
+    use crate::tui::form::AWS_IDX_SOURCE_PROFILE as SOURCE;
+    let aws = format!(
+        "{SEARCH_AWS}\n[profile role-x]\nsource_profile = stage\n\
+         role_arn = arn:aws:iam::123456789012:role/X\n"
+    );
+    let (_directory, _path, mut manager) = search_manager(&aws);
+    edit_aws_field(&mut manager, "role-x", SOURCE);
+
+    // Opening the field lists every base profile with the current one
+    // highlighted; Enter (or Tab) then leaves the value as it was.
+    press(&mut manager, KeyCode::Enter).unwrap();
+    let form = manager.aws_form.as_ref().unwrap();
+    assert_eq!(form.fields[SOURCE].value, "stage");
+    assert_eq!(form.source_suggestions.len(), 5);
+    assert_eq!(
+        form.source_suggestions[form.source_suggestion_selected].0,
+        "stage"
+    );
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "stage");
+    assert!(!manager.aws_form.as_ref().unwrap().is_editing());
+    assert!(!manager.aws_form.as_ref().unwrap().is_dirty());
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Tab).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "stage");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "stage");
+
+    // Picking another profile still works.
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Tab).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "PROD-b");
+}
+
+#[test]
+fn cursor_is_drawn_at_the_insertion_point() {
+    use super::super::render::with_cursor;
+    use crate::tui::form::FormField;
+    use crate::tui::form_ops::FieldOp;
+    let mut field = FormField::new("test", String::new(), true);
+    field.start_edit();
+    for character in "aé🙂z".chars() {
+        field.apply(FieldOp::InsertChar(character));
+    }
+    assert_eq!(with_cursor(&field), "aé🙂z│");
+    field.apply(FieldOp::MoveLeft);
+    field.apply(FieldOp::MoveLeft);
+    assert_eq!(with_cursor(&field), "aé│🙂z");
+    field.apply(FieldOp::MoveHome);
+    assert_eq!(with_cursor(&field), "│aé🙂z");
+    // An offset inside a character never splits it.
+    field.cursor_pos = 2;
+    assert_eq!(with_cursor(&field), "aé🙂z│");
+    field.cursor_pos = 99;
+    assert_eq!(with_cursor(&field), "aé🙂z│");
+
+    // Both forms draw it there.
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    manager.form.as_mut().unwrap().focused = 5; // Region
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "xyz");
+    press(&mut manager, KeyCode::Left).unwrap();
+    assert!(draw(&mut manager).contains("xy│z"));
+    press(&mut manager, KeyCode::Esc).unwrap();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    edit_aws_field(&mut manager, "dev", 0);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Home).unwrap();
+    press(&mut manager, KeyCode::Right).unwrap();
+    assert!(draw(&mut manager).contains("d│ev"));
+}
+
+#[test]
+fn failed_save_from_the_unsaved_prompt_returns_to_the_form() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+
+    // A new awzars profile with only a name fails validation.
+    press(&mut manager, KeyCode::Char('a')).unwrap();
+    manager.form.as_mut().unwrap().fields[0].value = "new-profile".into();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::UnsavedConfirm { is_awzars: true });
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(manager.mode, Mode::AddAwzars);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Error);
+    assert_eq!(
+        manager.form.as_ref().unwrap().fields[0].value,
+        "new-profile"
+    );
+    assert!(draw(&mut manager).contains(" Add awzars Profile "));
+
+    // An AWS edit with an empty name fails validation; once corrected,
+    // the save goes through.
+    // Asked again, it can still be saved, discarded or cancelled.
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::UnsavedConfirm { is_awzars: true });
+    press(&mut manager, KeyCode::Char('n')).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert!(manager.form.is_none());
+    edit_aws_field(&mut manager, "dev", 0);
+    manager.aws_form.as_mut().unwrap().fields[0].value.clear();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::UnsavedConfirm { is_awzars: false });
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(manager.mode, Mode::EditAws);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Error);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SEARCH_AWS);
+    manager.aws_form.as_mut().unwrap().fields[0].value = "dev".into();
+    manager.aws_form.as_mut().unwrap().fields[1].value = "eu-west-3".into();
+    ctrl(&mut manager, 's').unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        SEARCH_AWS.replacen("region = us-east-1", "region = eu-west-3", 1)
+    );
+}
