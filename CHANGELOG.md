@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `Cargo.toml` declares `rust-version = "1.94.1"`, the lowest toolchain that builds the locked dependency set (#165).
 - The AWS read catalog is split: the binary embeds only `catalog.json` (approved operations, services and metadata, 1.5 MB instead of 2.6 MB), and the exclusions with their reasons live in `catalog-excluded.json` for review. The generator's `--output`, `--refilter` and `--check` handle both files (#166).
 - `config.toml` no longer gets `mcp_readonly_accessible = false` written into every profile (#167).
+- `config.toml` no longer gets `allow_ai = false` written into every profile. A stored `allow_ai = false` still loads and is dropped on the next save.
 - The pre-commit hooks, including Betterleaks, also run in CI on pushes to `dev` and `main`, checking the pushed range; before, only pull requests were checked. CI also runs the Python tests and the catalog `--check`.
 - The release workflow runs `cargo deny check` before building, and `cargo deny` fails on yanked crates instead of warning. CI and release install a pinned Rust toolchain (1.99.1) instead of the latest stable. The `pre-commit-hooks` revision is pinned by commit SHA.
 - Lockfile refresh: `aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0, `arc-swap` 1.9.5, `openssl` 0.10.83, `quinn-proto` 0.11.19, `quinn-udp` 0.5.16, `rustix` 1.1.6, `anyhow` 1.0.105, `event-listener` 5.4.2.

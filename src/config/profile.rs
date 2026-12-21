@@ -75,7 +75,8 @@ pub struct Profile {
     /// Persistent AI consent across sessions; does not bypass password locks.
     /// Cleared when a password lock is set or removed, when the profile is
     /// cloned, and when an edit changes its tenant, app or role.
-    #[serde(default)]
+    /// Omitted from config.toml while false; a stored `false` still loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_ai: bool,
 
     /// Explicit operator opt-in; independent of the normal profile lock.
@@ -272,6 +273,26 @@ mod tests {
         let saved = toml::to_string(&profile).unwrap();
         assert!(toml::from_str::<Profile>(&saved).unwrap().allow_ai);
         assert!(toml::from_str::<Profile>(&format!("allow_ai = 'true'\n{document}")).is_err());
+    }
+
+    #[test]
+    fn persistent_ai_consent_is_omitted_from_saved_profiles_unless_enabled() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        let mut profile: Profile = toml::from_str(document).unwrap();
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(!saved.contains("allow_ai"), "{saved}");
+        assert!(!toml::from_str::<Profile>(&saved).unwrap().allow_ai);
+
+        profile.allow_ai = true;
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(saved.contains("allow_ai = true"), "{saved}");
+        assert!(toml::from_str::<Profile>(&saved).unwrap().allow_ai);
+
+        // A `false` written by an earlier version still loads, and is
+        // dropped on the next save.
+        let stored: Profile = toml::from_str(&format!("allow_ai = false\n{document}")).unwrap();
+        assert!(!stored.allow_ai);
+        assert!(!toml::to_string(&stored).unwrap().contains("allow_ai"));
     }
 
     #[test]
