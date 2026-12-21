@@ -275,4 +275,122 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn describing_an_unknown_service_is_refused() {
+        for service in ["", "no-such-service", "S3", " s3", "s3/ListBuckets"] {
+            for offset in [0, 100, usize::MAX] {
+                let error = describe(None, Some(service), offset).unwrap_err();
+                assert!(
+                    matches!(&error, AwzarsError::Config(message)
+                        if message.contains("no approved operations")),
+                    "{service:?} at {offset}: {error:?}"
+                );
+            }
+        }
+    }
+
+    /// The catalog's operation identifiers for `service`, in catalog order.
+    fn operations_of(service: &str) -> Vec<String> {
+        CATALOG
+            .operations
+            .iter()
+            .filter(|(_, entry)| entry.service == service)
+            .map(|(identifier, _)| identifier.clone())
+            .collect()
+    }
+
+    fn page_identifiers(page: &serde_json::Value) -> Vec<String> {
+        page["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}/{}",
+                    entry["service"].as_str().unwrap(),
+                    entry["operation"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn service_pages_hold_at_most_100_operations_and_walk_the_whole_service_once() {
+        let largest = CATALOG
+            .services
+            .iter()
+            .max_by_key(|service| operations_of(service).len())
+            .unwrap();
+        let expected = operations_of(largest);
+        assert!(expected.len() > 100, "{largest} needs more than one page");
+
+        let mut walked = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = describe(None, Some(largest), offset).unwrap();
+            assert_eq!(page["service"], largest.as_str());
+            assert_eq!(page["total"], expected.len());
+            let identifiers = page_identifiers(&page);
+            assert!(identifiers.len() <= 100, "page at {offset} is too long");
+            walked.extend(identifiers.iter().cloned());
+            match page["next_offset"].as_u64() {
+                None => {
+                    assert!(page["next_offset"].is_null());
+                    break;
+                }
+                Some(next) => {
+                    let next = usize::try_from(next).unwrap();
+                    assert_eq!(identifiers.len(), 100, "only the last page is short");
+                    assert_eq!(next, offset + identifiers.len());
+                    assert!(next < expected.len(), "next_offset past the end: {next}");
+                    offset = next;
+                }
+            }
+        }
+        assert_eq!(walked, expected);
+    }
+
+    #[test]
+    fn offsets_at_or_past_the_end_return_an_empty_last_page() {
+        let largest = CATALOG
+            .services
+            .iter()
+            .max_by_key(|service| operations_of(service).len())
+            .unwrap();
+        let expected = operations_of(largest);
+        let total = expected.len();
+
+        let last = describe(None, Some(largest), total - 1).unwrap();
+        assert_eq!(page_identifiers(&last), [expected[total - 1].clone()]);
+        assert!(last["next_offset"].is_null());
+
+        for offset in [total, total + 1, usize::MAX] {
+            let page = describe(None, Some(largest), offset).unwrap();
+            assert!(page_identifiers(&page).is_empty(), "offset {offset}");
+            assert!(page["next_offset"].is_null(), "offset {offset}");
+            assert_eq!(page["total"], total);
+        }
+    }
+
+    #[test]
+    fn a_small_service_fits_one_page_and_an_operation_wins_over_a_service() {
+        let page = describe(None, Some("s3"), 0).unwrap();
+        let expected = operations_of("s3");
+        assert!(!expected.is_empty() && expected.len() <= 100);
+        assert_eq!(page_identifiers(&page), expected);
+        assert!(page["next_offset"].is_null());
+
+        let summary = describe(None, None, 0).unwrap();
+        assert_eq!(summary["operation_count"], CATALOG.operations.len());
+        assert_eq!(
+            summary["supported_services"].as_array().unwrap().len(),
+            CATALOG.services.len()
+        );
+
+        let operation: ApprovedAwsOperation = "s3/ListBuckets".parse().unwrap();
+        let described = describe(Some(&operation), Some("no-such-service"), usize::MAX).unwrap();
+        assert_eq!(described["service"], "s3");
+        assert_eq!(described["operation"], "ListBuckets");
+    }
 }
