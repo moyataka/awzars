@@ -71,6 +71,8 @@ credential_process = /usr/local/bin/awzars credential-process --profile work
 - **Defaults to headless + remember-me**: When credentials expire, it automatically attempts silent headless re-authentication using saved browser cookies (no config needed)
 - **Pre-flight check**: Before launching a browser, verifies a session exists. Returns a clear error if no prior `awzars login --remember-me` session is found
 - **Skips check for remote Chrome**: When `CHROME_REMOTE_URL` is set, connects to remote Chrome directly (no local session needed)
+- **Explicitly disabled persistence**: local headless refresh with `remember_me = false` fails before launching Chrome unless a cookie store (`cookies.enc`) exists; with one, its cookies are injected into a temporary profile (and not re-saved). Visible and remote browsers remain supported.
+- **Keychain write failure after sign-in**: returns the issued credentials with a warning; failure to save does not discard them.
 
 ```bash
 # First time: establish a persistent session
@@ -116,6 +118,7 @@ src/
 │   │   ├── pipeline.rs          # try_load_credentials: cache → keyring fallback (single source of truth)
 │   │   └── refresh_lock.rs      # Per-profile cross-process refresh lock (<config-dir>/refresh-<profile>.lock, 60 s wait bound)
 │   └── lock.rs                  # Per-profile password lock + AI consent gate (Argon2id; session-scoped tokens bound to lock verifier + boot)
+│       # password_prompt.rs owns /dev/tty echo restoration and zeroized input
 ├── storage/
 │   ├── cache.rs                 # In-memory credential cache (per-profile)
 │   └── keyring.rs               # OS keychain integration (single JSON entry per profile)
@@ -136,10 +139,12 @@ src/
 │   └── manager/
 │       ├── mod.rs               # ConfigManager type, event loop, key/mouse routing
 │       ├── handlers.rs          # Per-mode key handlers + form save/refresh
-│       └── render.rs            # Widget construction (impl ConfigManager block)
+│       ├── render.rs            # Widget construction (impl ConfigManager block)
+│       └── search.rs            # `/` name filter; maps filtered rows to profiles
 └── util/
-    ├── atomic_write.rs          # unlink → O_EXCL|O_NOFOLLOW open → fchmod → rename, used by all on-disk persistence
+    ├── atomic_write.rs          # unique O_EXCL temp file (tempfile) → chmod → fsync → rename, used by all on-disk persistence
     └── perms.rs                 # enforce_perms_no_symlink: symlink-safe chmod helper
+    # interrupt.rs defers SIGINT/SIGTERM while browser/terminal cleanup is needed
 ```
 
 The `manager/` directory is a single Rust module split across three files: each
@@ -160,6 +165,7 @@ awzars tui                # Interactive config manager (profiles + AWS config)
 awzars set-password       # Set / change / --remove the password lock on a profile
 awzars unlock             # Unlock a locked profile (or grant AI consent on an unlocked one) for this terminal session
 awzars lock               # Drop this session's unlock token for a profile
+awzars completions <sh>   # Print a completion script (bash, zsh, fish, powershell; elvish also works)
 ```
 
 Global options: `-p`/`--profile` (default: "default"; commands take no positional profile, e.g. `awzars --profile work unlock`), `-v`/`-vv`/`-vvv`, `-q`/`--quiet`, `--config-dir` (env: `AWZARS_CONFIG_DIR`).
@@ -171,7 +177,15 @@ Environment variables:
 - `CHROME_REMOTE_URL`: use a remote Chrome (see Remote Chrome Setup). `CHROME`: path to the local Chrome binary (a macOS `.app` bundle is resolved to its binary).
 - `RUST_LOG`: log filter when `--quiet` is not set.
 
-Login options: `--role-arn`, `--azure-tenant`, `--azure-app`, `--session-duration`, `--headless`, `--no-sandbox`, `--force-refresh`, `-o`/`--output` (text/json/table), `--credential-process`, `--show-secrets`, `--remember-me`, `--allow-insecure-remote-chrome`, `--session-remember` (persist AI consent for the session; default re-prompts every call)
+Login options: `--role-arn`, `--azure-tenant`, `--azure-app`, `--session-duration`, `--session-policy FILE`, `--headless`, `--no-sandbox`, `--force-refresh`, `-o`/`--output` (text/json/table), `--credential-process`, `--show-secrets`, `--remember-me`, `--allow-insecure-remote-chrome`, `--session-remember` (persist AI consent for the session; default re-prompts every call)
+
+Approved sessions: `read-only --target NAME --capability NAME` resolves a configured target in `profiles.<profile>.read_only.targets`, checks its enabled capability, enforces the existing lock, loads source credentials internally and issues a final 900-second `AssumeRole` session. Config uses validated target/role/region types. A sealed permission trait and closed capability enum construct policies; no caller JSON/actions/role/region/endpoint/duration inputs are accepted. Fixed capabilities: `s3-list-buckets`, `ec2-describe-instances`, `eks-describe-cluster`. The `aws-read` capability additionally requires an approved `--aws-operation service/ApiOperation` from the pinned AWS catalog that the target lists in `aws_read_operations` (empty allows none); optional `aws_read_resources` replaces the `Resource: "*"` allow with ARNs in the target's account; `read-catalog` exposes non-secret discovery. The catalog is one entry per line, SHA-256-pinned in `catalog.rs` tests, and `scripts/update_aws_read_catalog.py --check` must pass (CI runs it; `--refilter` applies rule changes offline). Only `catalog.json` (operations, services, snapshot metadata) is embedded; the exclusion list with reasons lives in the sibling `catalog-excluded.json`, which the generator writes and checks but the binary never reads. Policies remain operation-scoped, with a conditioned S3-mediated KMS decryption dependency for object downloads. Explicit denials guard other actions and supported resource/region scope, plus API key paths for `apigateway:GET`. Sessions are named `awzars-read-only.<target>[.<client>]` (64-char cap). Without `--client`, printing keys to a terminal needs `--show-secrets`. No final-session cache or unrestricted fallback. With --client, the profile must explicitly set mcp_readonly_accessible = true (default false, including legacy clients); an enrolled secret on private stdin authenticates a grant bound to profile/source/lock/target settings by an HMAC keyed with the per-profile keychain item `mcp_binding_key` (records its config file; removed by delete-profile); only that path skips the normal gate and returns restricted sessions. enroll-mcp/revoke-mcp/set-mcp-access require an operator terminal and current password or explicit confirmation. enroll-mcp --secret-stdout requires stdout to be a pipe or socket and emits 43 URL-safe characters plus LF after saving its verifier/grant; the separate MCP saves it in its OS keyring. It conflicts with legacy --secret-file. MCP retrieves the secret per request, with no secret/session cache or shared service. Awzars rechecks the exact saved grant/binding/flag immediately before bounded private output. Disabling the flag preserves grants; re-enabling never restores revoked clients. Tracing and core dumping are disabled for private credential/registration commands. No general unlock token is created. Authentication failures exit 12; see auth/mcp.rs and config/read_only/clients.rs. The same-account bearer secret is protected by deployment/tool restrictions, not OS isolation. See `src/auth/aws/read_only`, `src/config/read_only.rs`, `src/cli/commands/read_only.rs`, `docs/restricted-sessions.md` and `docs/aws-read-catalog.md`. This is not complete AWS coverage or a Kubernetes authorization boundary.
+
+Session policies: `login --session-policy FILE` reads and validates an inline JSON policy before authentication, then supplies it to `AssumeRoleWithSAML`. Like identity overrides, these logins use request scope: no stored credential reads/writes or saved role changes. Password and AI gates remain mandatory. `login --credential-process` can return the result to a consumer; the standalone `credential-process` command has no policy option. The file need not be read-only; AWS validates IAM semantics. Example policies allow only S3 bucket listing, only EC2 instance descriptions, or deny all actions. The Fish verifier compares the same S3 listing under allowed and denied sessions, without write requests. Its optional fourth argument selects an existing downstream role: normal source credentials remain gated, and the policy is applied to that final `AssumeRole` call instead of the SAML exchange. See `docs/restricted-sessions.md` and `examples/verify-restricted-session.fish` for the account verification procedure.
+
+EKS verification: `examples/verify-eks-session.fish` takes the awzars binary, source profile, region, target role, cluster, and optional namespace. It compares `DescribeCluster` under an EKS-description policy and deny-all, then uses private temporary kubeconfig and non-persistent Kubernetes identity/permission reviews. Both reviews use `kubectl create --raw`, including on clients without `auth whoami`; the server must expose `authentication.k8s.io/v1` identity reviews. Exit 3 means a restricted AWS session retained Kubernetes write or execution permission; exit 0 only means the sampled writes were denied, not that all Kubernetes access is read-only. It preserves the existing locks and never performs workload writes. Run offline tests with `python3 tests/verify_eks_session.py`.
+
+Integration scope: the strict read-only MCP for agent incident inspection and logs is a separate project. Do not implement that MCP here. Awzars owns authentication/session-policy support; the MCP owns approved operations, parameter/target validation and execution. Live tests confirmed S3 and EKS management allow/deny enforcement on the final assumed role, but Kubernetes retained pod creation, deployment patching, pod deletion and pod execution permissions even under an AWS deny-all session. Record this as an EKS/Kubernetes limitation of IAM session policies, not a successful Kubernetes read-only restriction. The separate MCP must keep credentials/tokens and alternate direct access inaccessible to the agent while enforcing Kubernetes reads. Normal awzars locks remain mandatory; only an authenticated approved MCP grant receives the read-session exception. Arbitrary session-policy files never qualify. See the integration boundary in `docs/restricted-sessions.md`.
 
 Login role resolution (`login.rs` `resolve_role` / `choose_role`): if the profile's configured `role_arn` is missing from the SAML assertion and a person can answer (stdin and stdout are terminals, no `--credential-process`), login warns and opens the role picker (a single remaining role is confirmed with y/N, default No), then asks whether to save the chosen role (default No). Declining stores neither the role nor the credentials. An explicit `--role-arn` is never replaced. Otherwise the error `RoleNotInAssertion` (exit 3) lists up to 5 closest roles (case-only match, then same account, then edit distance) and the two ways to fix the profile. `list-roles` (table/text output) prints a note on stderr when the configured role is missing.
 
@@ -198,7 +212,7 @@ Opt-in per-profile gate that fences credential-producing operations (`login`, `c
 **Two protection levels** (independent — either, both, or neither apply per profile):
 
 1. **Password lock**: enabled by `awzars --profile <profile> set-password`. Stores an Argon2id PHC string in the profile entry. Every credential operation in a fresh terminal session prompts for the password (or refuses, if non-interactive — see below).
-2. **AI consent**: applies whenever the environment contains a known AI marker (`CLAUDECODE` or `AI_AGENT` by default, configurable via the profile's `lock_ai_markers`). Even *unlocked* profiles refuse credential operations under AI until the user consents. The y/N prompt is gated on `stdin().is_terminal()`: fires per call during interactive `login` / `list-roles` (pass `--session-remember` to persist), skipped under piped stdin (AWS CLI's `credential_process`, Claude Code's Bash tool) — those refuse with `AiContextBlocked` pointing at `awzars unlock --allow-ai`. Password prompts for locked profiles are separate (read from `/dev/tty`). Locked + AI refuses without any prompt; see `SECURITY_AUDIT.md` for rationale.
+2. **AI consent**: applies whenever the environment contains a known AI marker: `CLAUDECODE` or `AI_AGENT`, plus the agent variables the `is-ai-agent` crate knows (env only, no filesystem checks; see `lock::detect_ai_context`). A profile's `lock_ai_markers` replaces all of these; an empty list turns detection off. Persistent consent (`Profile.allow_ai`) is cleared when a lock is set or removed, on TUI clone, and when the tenant/app/role changes, and `login` identity overrides ignore it. Even *unlocked* profiles refuse credential operations under AI until the user consents. The y/N prompt is gated on `stdin().is_terminal()`: fires per call during interactive `login` / `list-roles` (pass `--session-remember` to persist), skipped under piped stdin (AWS CLI's `credential_process`, Claude Code's Bash tool) — those refuse with `AiContextBlocked` pointing at `awzars unlock --allow-ai`. Password prompts for locked profiles are separate (read from `/dev/tty`). Locked + AI refuses without any prompt; see `SECURITY_AUDIT.md` for rationale.
 
 **Session boundary** is resolved by priority: (1) `AWZARS_SESSION_ID` (`[A-Za-z0-9_]{1,64}`, explicit override → `env-<key>`); (2) `CLAUDE_CODE_SESSION_ID` (the Claude conversation id → `claude-<hex>`) — exported into every command Claude spawns, so an `awzars unlock` run from the Claude prompt and the agent's later AWS calls share one scope even though each command runs in its own `setsid`/PTY session (this is what fixes "unlock doesn't work under claude agents"); (3) the controlling-terminal session via a bounded (32-hop) ancestry walk to the nearest tty-owning ancestor (`sid-<n>`, distinct per terminal / zellij pane) — `/proc/<pid>/stat` on Linux, `proc_pidinfo(PROC_PIDTBSDINFO)` + `getsid(pid)` on macOS — falling back to `getsid(0)`. Token is a JSON file `<scope_key>-<profile>.json` (mode 0o600) in `$XDG_RUNTIME_DIR/awzars/sessions/` (auto-reaped on logout where that is a tmpfs); when `XDG_RUNTIME_DIR` is unset, in `ProjectDirs` `cache_dir()` + `awzars/sessions/`: `~/Library/Caches/com.awzars.awzars/awzars/sessions/` on macOS, `${XDG_CACHE_HOME:-~/.cache}/awzars/awzars/sessions/` on Linux.
 
@@ -236,6 +250,7 @@ Schema additions on `Profile` (all `Option<_>`, omitted when unset): `lock_verif
 - **tempfile**: Ephemeral browser data directories (auto-cleaned on drop)
 - **argon2**: Argon2id password hashing for the per-profile lock verifier
 - **sha2**: SHA-256 fingerprint of the lock verifier stored in session unlock tokens
+- **is-ai-agent** (pinned `=0.10.0`, no dependencies, `forbid(unsafe_code)`): environment-variable table of AI coding agents, used by the AI-consent gate. Review its diff before every bump: it decides what counts as an agent
 - **nix** (`process`, `signal`, `term`): `getsid()` / `kill(sid, 0)` for session-scoped unlock tokens and termios to disable echo for `/dev/tty` password prompts (the `sid-` scope's session id is resolved by walking up to the controlling-terminal ancestor via `/proc` on Linux or `proc_pidinfo` on macOS — see Profile Locking / L-9). Unix-only, not platform-guarded: this is why Windows does not build
 - **libc** (macOS-only dependency): `proc_pidinfo` for the ancestry walk and `sysctlbyname("kern.bootsessionuuid")` for the boot id
 
@@ -262,8 +277,8 @@ Schema additions on `Profile` (all `Option<_>`, omitted when unset): `lock_verif
 - Ephemeral `--user-data-dir` with `tempfile::TempDir` auto-cleanup (non-remember-me sessions)
 - SAML client-side validation: issuer (URL-normalized), audience, Recipient, time window (30s skew), inverted-time-window rejection. **No XML-DSIG verification client-side** — integrity is delegated to TLS-to-Azure plus AWS STS re-verification in `AssumeRoleWithSAML`.
 - Error messages redacted to avoid leaking tenant IDs, issuer URLs, or Recipient values
-- Safe Rust except for small, `SAFETY`-commented macOS FFI calls in `auth/lock.rs` (`proc_pidinfo`, `sysctlbyname`)
-- CI (`.github/workflows/ci.yml`) runs on push/PR to `dev`/`main` and weekly: `cargo fmt --check` on Linux, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` on Linux and macOS; `cargo deny check`; a static musl build via cargo-zigbuild; and, on pull requests only, the `.pre-commit-config.yaml` hooks on the files the PR changes. Windows is not built in CI yet. Release artifacts are built by `.github/workflows/release.yml` from `v*` tags (see Releasing).
+- Safe Rust except for small, `SAFETY`-commented libc FFI calls: `proc_pidinfo` and `sysctlbyname` (macOS) in `auth/lock.rs`, and `setrlimit(RLIMIT_CORE)` plus Linux-only `prctl(PR_SET_DUMPABLE)` in `auth/mcp.rs` (whose tests also call `getrlimit` and `prctl`)
+- CI (`.github/workflows/ci.yml`) runs on push/PR to `dev`/`main` and weekly: `cargo fmt --check` on Linux, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` on Linux and macOS; `cargo deny check`; a static musl build via cargo-zigbuild; the `.pre-commit-config.yaml` hooks on the changes of a pull request or of a push (the pushed range); and the Python tests plus the AWS read-only catalog check. The Rust toolchain is pinned by `RUST_TOOLCHAIN` in both workflows. Windows is not built in CI yet. Release artifacts are built by `.github/workflows/release.yml` from `v*` tags (see Releasing).
 
 ## Configuration
 
@@ -273,7 +288,7 @@ Stored in `<config-dir>/config.toml`. `<config-dir>` is `$XDG_CONFIG_HOME/awzars
 
 ## Cookie Store (Remote → Local Session Transfer)
 
-When authenticating via remote Chrome (`CHROME_REMOTE_URL`) with `--remember-me`, session cookies are extracted and saved locally to `<config-dir>/chromium/<profile>/cookies.enc` (mode 0o600, ChaCha20-Poly1305 encrypted). This enables subsequent `credential-process` calls to silently re-authenticate using **local** headless Chrome — no remote Chrome needed after the initial login.
+When authenticating via remote Chrome (`CHROME_REMOTE_URL`) with `--remember-me`, session cookies are extracted and saved locally to `<config-dir>/chromium/<profile>/cookies.enc` (mode 0o600, ChaCha20-Poly1305 encrypted). Unset `CHROME_REMOTE_URL` to let subsequent `credential-process` calls silently re-authenticate using **local** headless Chrome. While the variable remains set, browser refreshes continue using remote Chrome and require the explicit `ws://` permission.
 
 Flow:
 1. `CHROME_REMOTE_URL=ws://... awzars login --remember-me --allow-insecure-remote-chrome` → authenticate via remote Chrome, cookies saved locally
@@ -305,7 +320,7 @@ awzars login --headless --remember-me
 
 Without `--remember-me`, `--headless` is an error unless a cookie store exists (injected cookies from a prior remote Chrome session). If session cookies are expired, headless mode fails with a message to re-run interactively.
 
-When `CHROME_REMOTE_URL` is set, `--headless` controls whether the remote browser is expected to have a display (headless remote Chrome should also have been launched with `--headless`).
+When `CHROME_REMOTE_URL` is set, awzars connects to an already-running browser. Its `--headless` flag does not change that remote browser's window; Chrome's own launch command determines whether it is headless.
 
 ## Remote Chrome Setup
 
@@ -315,7 +330,7 @@ When used with `--remember-me`, session cookies are automatically extracted and 
 
 Security:
 - `wss://` is required by default (TLS-encrypted WebSocket)
-- `ws://` (unencrypted) is rejected unless `--allow-insecure-remote-chrome` is passed (`credential-process` also honours the profile's `allow_insecure_remote_chrome`; `login` reads only the flag)
+- `ws://` (unencrypted) is rejected unless `--allow-insecure-remote-chrome` is passed (`credential-process` also honours the profile's `allow_insecure_remote_chrome`, but only for loopback hosts; `login` reads only the flag)
 - `--allow-insecure-remote-chrome` prints a prominent warning about unencrypted credential exposure, plus a separate warning when the host is not loopback
 - WebSocket session IDs are redacted from log output
 - URLs with embedded userinfo (`user:pass@host`) are rejected
@@ -329,8 +344,22 @@ On macOS, start Chrome with remote debugging:
 ```bash
 /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
   --remote-debugging-port=9222 \
-  --remote-debugging-address=0.0.0.0 \
-  --user-data-dir="/tmp/chrome_dev_session"
+  --user-data-dir="/tmp/chrome_dev_session" \
+  --no-first-run \
+  --no-default-browser-check \
+  "about:blank"
+```
+
+This opens a visible window with a separate browser profile. The profile keeps
+its session while the directory remains intact; `/tmp` may be cleaned up. Use
+a persistent directory if the session needs to survive temporary-file cleanup.
+The `--no-first-run` and `--no-default-browser-check` flags skip Chrome's setup
+prompts, and `about:blank` opens a blank page.
+
+```text
+awzars (Linux) -- CDP via SSH tunnel --> Chrome (macOS)
+      |
+      +-- save credentials --> OS keyring (Linux)
 ```
 
 SSH port forward from Linux to Mac:
@@ -350,9 +379,18 @@ ssh -R 9222:localhost:9222 user@linux-host -N
 Then on Linux:
 
 ```bash
+# Read webSocketDebuggerUrl through the tunnel; repeat after Chrome restarts.
+curl http://localhost:9222/json/version
 export CHROME_REMOTE_URL="ws://localhost:9222/devtools/browser/xxx"
-awzars login --allow-insecure-remote-chrome
+awzars login --profile default --remember-me --allow-insecure-remote-chrome
 ```
+
+The OS keyring on Linux must also be unlocked to save credentials and cookie
+encryption keys. This is independent of the macOS browser session; see
+[Headless / SSH keyring unlock](docs/headless-keyring.md). For AWS CLI refreshes
+that continue using remote Chrome, add `--allow-insecure-remote-chrome` to the
+existing `credential_process` command, or set
+`allow_insecure_remote_chrome = true` in the awzars profile.
 
 ### Option 2: Chrome on remote Linux
 
@@ -387,6 +425,7 @@ awzars login --allow-insecure-remote-chrome
 ### Key Bindings
 
 **Browse**: `↑/k` `↓/j` navigate, `a` add, `e`/`Enter` edit, `d` delete, `Tab`/`Shift+Tab` switch tabs, `q` quit
+**Search**: `/` filters the current tab's list by profile name (case-insensitive substring); type to narrow, `Backspace` edit, `↑/↓` move, `Enter` keep the filter and act on the filtered list, `Esc` clear it (in Browse, `Esc` clears an active filter and never quits; `q` or `Ctrl+C` quits). Each tab keeps its own filter
 **Edit/Add**: `↑/↓`/`Tab` move between fields, `Enter` start/confirm field edit, `Esc` cancel, `Ctrl+S` save, `Ctrl+D` clear focused field
 **Autocomplete**: `↑/↓` navigate suggestions, `Tab` accept — available for `credential_process` (awzars profile names) and `source_profile` (all non-assume-role AWS profile names, awzars-bound ones tagged `[awzars]`)
 
@@ -405,7 +444,7 @@ awzars login --allow-insecure-remote-chrome
 2. Navigate to Azure AD login URL (tenant_id validated as UUID)
 3. User authenticates (MFA supported)
 4. Capture the SAMLResponse from the browser's HTTPS POST to an AWS sign-in host's `/saml` endpoint (`browser/saml_capture.rs`), before the AWS console receives it
-5. **Shut down the browser** (graceful CDP close before any further processing — avoids spurious chromiumoxide WARN messages and prevents the AWS role-selection page from appearing live alongside the terminal TUI selector)
+5. **Shut down the browser** before any further processing, including on SIGINT/SIGTERM: clear temporary-session cookies, close and wait for owned Chrome (bounded kill fallback), then remove its temporary profile. With `CHROME_REMOTE_URL`, close only the page awzars opened and disconnect, leaving the remote Chrome running. SIGKILL and crashes cannot run cleanup. Interactive `list-roles` retries a timed-out local headless sign-in once visibly.
 6. Parse roles from assertion, validate issuer/audience/recipient/time-window
 7. Call STS AssumeRoleWithSAML (region resolved as profile `region` → AWS default chain → `us-east-1` fallback)
-8. Cache credentials in memory and store in keychain
+8. Cache credentials in memory and try to store in the keychain; a keychain write failure warns but still returns the newly issued credentials.

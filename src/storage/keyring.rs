@@ -92,6 +92,7 @@ impl KeyringStorage {
             "session_token",
             "expiration",
             "cookie_key",
+            "mcp_binding_key",
         ];
 
         self.delete_fields(&keys)?;
@@ -128,7 +129,7 @@ impl KeyringStorage {
         let mut failures = Vec::new();
         for key in keys {
             let failure = match self.entry_for_field(key) {
-                Ok(entry) => match entry.delete_credential() {
+                Ok(entry) => match delete_entry(&entry, cfg!(target_os = "macos")) {
                     Ok(()) | Err(keyring::Error::NoEntry) => None,
                     Err(e) => Some(e.to_string()),
                 },
@@ -167,6 +168,26 @@ impl KeyringStorage {
     }
 }
 
+fn delete_entry(entry: &Entry, verify: bool) -> keyring::Result<()> {
+    match entry.delete_credential() {
+        Ok(()) => {}
+        Err(keyring::Error::NoEntry) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    if verify {
+        match entry.get_secret().map(Zeroizing::new) {
+            Err(keyring::Error::NoEntry) => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(keyring::Error::PlatformFailure(
+                    "keychain item still exists after deletion".into(),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod test_keychain {
     //! An in-memory keychain for the current test thread. In test builds
@@ -186,17 +207,24 @@ pub(crate) mod test_keychain {
     thread_local! {
         static ITEMS: RefCell<Option<HashMap<String, Slot>>> = const { RefCell::new(None) };
         static FAIL_WRITES: Cell<bool> = const { Cell::new(false) };
+        static IGNORE_DELETES: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Route this thread's `KeyringStorage` entries to a fresh, empty store.
     pub(crate) fn install() {
         ITEMS.with(|items| *items.borrow_mut() = Some(HashMap::new()));
         FAIL_WRITES.with(|fail| fail.set(false));
+        IGNORE_DELETES.with(|ignore| ignore.set(false));
+        FAIL_DELETES.with(|fail| fail.set(false));
     }
 
     /// Make every write on this thread fail (`true`) or succeed again.
     pub(crate) fn fail_writes(on: bool) {
         FAIL_WRITES.with(|fail| fail.set(on));
+    }
+
+    pub(super) fn ignore_deletes(on: bool) {
+        IGNORE_DELETES.with(|ignore| ignore.set(on));
     }
 
     /// The entry for `service`/`user` in this thread's store, created empty
@@ -233,6 +261,9 @@ pub(crate) mod test_keychain {
         }
 
         fn delete_credential(&self) -> keyring::Result<()> {
+            if IGNORE_DELETES.with(Cell::get) {
+                return Ok(());
+            }
             if FAIL_DELETES.with(|fail| fail.get()) {
                 return Err(keyring::Error::NoStorageAccess("keychain locked".into()));
             }
@@ -298,15 +329,31 @@ fn credentials_to_entry(
         Zeroizing::new(serde_json::to_string(&stored).map_err(|e| {
             AwzarsError::Keyring(format!("Failed to serialize credentials: {}", e))
         })?);
-    entry
-        .set_password(&json)
-        .map_err(|e| AwzarsError::Keyring(format!("Failed to store credentials: {}", e)))
+    entry.set_password(&json).map_err(|error| {
+        AwzarsError::Keyring(format!(
+            "Failed to store AWS credentials in the OS keyring. The keyring may be \
+             locked after a reboot. Unlock the OS keyring or allow access in this \
+             login session, then retry your original command.\n\
+             Details: {}",
+            error
+        ))
+    })
 }
 
 /// Deserialize the consolidated credentials JSON held in `entry`, if it was
 /// issued for `identity`.
 fn credentials_from_entry(entry: &Entry, identity: &str) -> Result<Option<Credentials>> {
-    let json = match read_secret(entry, "the stored AWS credentials")? {
+    let json = match read_secret(entry, "the stored AWS credentials").map_err(|error| {
+        AwzarsError::Keyring(format!(
+            "Cannot load stored AWS credentials: OS keyring access failed.\n\
+             Credential expiration could not be checked. The OS keyring may be \
+             locked after a reboot.\n\
+             Unlock the OS keyring in this login session, then retry your \
+             original AWS CLI command.\n\
+             Details: {}",
+            error
+        ))
+    })? {
         Some(j) => j,
         None => return Ok(None),
     };
@@ -327,6 +374,24 @@ fn credentials_from_entry(entry: &Entry, identity: &str) -> Result<Option<Creden
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_verification_detects_silently_retained_items() {
+        test_keychain::install();
+        let entry = KeyringStorage::new("delete-verification")
+            .unwrap()
+            .entry_for_field("credentials")
+            .unwrap();
+        entry.set_secret(b"test-only-secret").unwrap();
+        test_keychain::ignore_deletes(true);
+        let error = delete_entry(&entry, true).unwrap_err();
+        assert!(error.to_string().contains("still exists"));
+        assert!(!error.to_string().contains("test-only-secret"));
+        test_keychain::ignore_deletes(false);
+        delete_entry(&entry, true).unwrap();
+        delete_entry(&entry, true).unwrap();
+        assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+    }
     use keyring::mock::MockCredential;
 
     fn mock_entry() -> Entry {
@@ -389,8 +454,23 @@ mod tests {
     fn credentials_read_error_is_reported() {
         for err in read_errors() {
             let entry = mock_entry();
+            credentials_to_entry(&entry, &credentials(), "identity").unwrap();
             mock_of(&entry).set_error(err);
-            assert!(credentials_from_entry(&entry, "identity").is_err());
+            let error = credentials_from_entry(&entry, "identity").unwrap_err();
+            assert!(matches!(error, AwzarsError::Keyring(_)));
+            let message = error.to_string();
+            assert!(message.contains("OS keyring access failed"), "{message}");
+            assert!(
+                message.contains("Credential expiration could not be checked"),
+                "{message}"
+            );
+            assert_eq!(
+                credentials_from_entry(&entry, "identity")
+                    .unwrap()
+                    .unwrap()
+                    .access_key_id,
+                "stored-key"
+            );
         }
     }
 
@@ -452,13 +532,14 @@ mod tests {
         .unwrap();
     }
 
-    const ALL_FIELDS: [&str; 6] = [
+    const ALL_FIELDS: [&str; 7] = [
         "credentials",
         "access_key_id",
         "secret_access_key",
         "session_token",
         "expiration",
         "cookie_key",
+        "mcp_binding_key",
     ];
 
     fn store_fields(storage: &KeyringStorage, fields: &[&str]) {
@@ -492,7 +573,7 @@ mod tests {
         test_keychain::fail_deletes(false);
 
         let message = result.expect_err("a refused delete must fail").to_string();
-        assert!(message.contains("6 keychain items"), "{message}");
+        assert!(message.contains("7 keychain items"), "{message}");
         for field in ALL_FIELDS {
             assert!(
                 message.contains(&format!("delete-refused:{field} (")),

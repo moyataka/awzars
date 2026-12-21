@@ -8,6 +8,8 @@ use std::collections::HashMap;
 /// Main configuration file structure
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, toml::Value>,
     /// Override the default ~/.aws/config path used by the TUI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aws_config_path: Option<String>,
@@ -20,6 +22,8 @@ pub struct Config {
 /// A single profile configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Profile {
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, toml::Value>,
     /// Azure AD configuration
     pub azure: AzureConfig,
 
@@ -54,7 +58,7 @@ pub struct Profile {
     /// Argon2id PHC string. `Some(_)` means the profile is password-locked;
     /// credential operations require a prior `awzars unlock <profile>` in the
     /// same terminal session. `None` means no password — but AI agents in the
-    /// session still need a one-time consent (see `auth::lock`).
+    /// session still need consent unless `allow_ai` is enabled (see `auth::lock`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_verifier: Option<String>,
 
@@ -62,10 +66,27 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_ttl_hours: Option<u64>,
 
-    /// Override the built-in AI marker list (`CLAUDECODE`, `AI_AGENT`).
-    /// `Some(vec![])` disables AI detection for this profile.
+    /// Replace the built-in AI detection (`CLAUDECODE`, `AI_AGENT` and the
+    /// `is-ai-agent` detector) with this marker list. `Some(vec![])`
+    /// disables AI detection for this profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_ai_markers: Option<Vec<String>>,
+
+    /// Persistent AI consent across sessions; does not bypass password locks.
+    /// Cleared when a password lock is set or removed, when the profile is
+    /// cloned, and when an edit changes its tenant, app or role.
+    /// Omitted from config.toml while false; a stored `false` still loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_ai: bool,
+
+    /// Explicit operator opt-in; independent of the normal profile lock.
+    /// Omitted from config.toml while false; a stored `false` still loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_readonly_accessible: bool,
+
+    /// Explicit targets and capabilities available to the approved read-only command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<super::ReadOnlyAccess>,
 }
 
 impl Profile {
@@ -73,6 +94,7 @@ impl Profile {
     pub fn new(azure: AzureConfig) -> Self {
         Self {
             azure,
+            extra: Default::default(),
             region: None,
             role_arn: None,
             principal_arn: None,
@@ -83,6 +105,9 @@ impl Profile {
             lock_verifier: None,
             lock_ttl_hours: None,
             lock_ai_markers: None,
+            allow_ai: false,
+            mcp_readonly_accessible: false,
+            read_only: None,
         }
     }
 
@@ -238,6 +263,82 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_ai_consent_defaults_off_and_round_trips() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        let mut profile: Profile = toml::from_str(document).unwrap();
+        assert!(!profile.allow_ai);
+        profile.allow_ai = true;
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(toml::from_str::<Profile>(&saved).unwrap().allow_ai);
+        assert!(toml::from_str::<Profile>(&format!("allow_ai = 'true'\n{document}")).is_err());
+    }
+
+    #[test]
+    fn persistent_ai_consent_is_omitted_from_saved_profiles_unless_enabled() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        let mut profile: Profile = toml::from_str(document).unwrap();
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(!saved.contains("allow_ai"), "{saved}");
+        assert!(!toml::from_str::<Profile>(&saved).unwrap().allow_ai);
+
+        profile.allow_ai = true;
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(saved.contains("allow_ai = true"), "{saved}");
+        assert!(toml::from_str::<Profile>(&saved).unwrap().allow_ai);
+
+        // A `false` written by an earlier version still loads, and is
+        // dropped on the next save.
+        let stored: Profile = toml::from_str(&format!("allow_ai = false\n{document}")).unwrap();
+        assert!(!stored.allow_ai);
+        assert!(!toml::to_string(&stored).unwrap().contains("allow_ai"));
+    }
+
+    #[test]
+    fn mcp_access_requires_explicit_boolean_opt_in() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        assert!(
+            !toml::from_str::<Profile>(document)
+                .unwrap()
+                .mcp_readonly_accessible
+        );
+        for enabled in [false, true] {
+            let profile: Profile =
+                toml::from_str(&format!("mcp_readonly_accessible = {enabled}\n{document}"))
+                    .unwrap();
+            assert_eq!(profile.mcp_readonly_accessible, enabled);
+            assert!(profile.read_only.is_none());
+        }
+        for invalid in ["'true'", "1", "[]"] {
+            assert!(toml::from_str::<Profile>(&format!(
+                "mcp_readonly_accessible = {invalid}\n{document}"
+            ))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_access_is_omitted_from_saved_profiles_unless_enabled() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        let mut profile: Profile = toml::from_str(document).unwrap();
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(!saved.contains("mcp_readonly_accessible"), "{saved}");
+        assert!(
+            !toml::from_str::<Profile>(&saved)
+                .unwrap()
+                .mcp_readonly_accessible
+        );
+
+        profile.mcp_readonly_accessible = true;
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(saved.contains("mcp_readonly_accessible = true"), "{saved}");
+        assert!(
+            toml::from_str::<Profile>(&saved)
+                .unwrap()
+                .mcp_readonly_accessible
+        );
+    }
 
     fn profile_with_app_id_uri(app_id_uri: &str) -> Profile {
         Profile::new(AzureConfig::new(

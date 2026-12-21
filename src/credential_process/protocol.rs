@@ -4,8 +4,6 @@
 //! to the AWS CLI and SDKs. The output must be a JSON object written to stdout.
 //!
 //! Reference: https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sourcing-external.html
-
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -14,7 +12,7 @@ use crate::error::Result;
 // Match botocore's advisory refresh window so a refresh does not return the
 // same credentials that caused the SDK to call us in the first place. Applies
 // to sessions of 30 minutes or more; see `refresh_buffer` for shorter ones.
-const REFRESH_BUFFER: chrono::Duration = chrono::Duration::minutes(15);
+const REFRESH_BUFFER: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 
 /// Refresh window for credentials minted with a `lifetime_secs` session:
 /// the SDK's 15-minute advisory window, shrunk to half the lifetime for
@@ -22,13 +20,13 @@ const REFRESH_BUFFER: chrono::Duration = chrono::Duration::minutes(15);
 /// window, so this deliberately serves cached credentials while the SDK is
 /// already asking for a refresh; otherwise every call would re-run the browser
 /// login. A non-positive lifetime yields a zero buffer (serve until expiry).
-fn refresh_buffer(lifetime_secs: i64) -> chrono::Duration {
-    REFRESH_BUFFER.min(chrono::Duration::seconds(lifetime_secs.max(0) / 2))
+fn refresh_buffer(lifetime_secs: i64) -> jiff::SignedDuration {
+    REFRESH_BUFFER.min(jiff::SignedDuration::from_secs(lifetime_secs.max(0) / 2))
 }
 
 /// Whether credentials expiring at `expiration` may still be served at `now`
 /// for a session configured to last `lifetime_secs`.
-pub fn is_fresh(expiration: DateTime<Utc>, now: DateTime<Utc>, lifetime_secs: i64) -> bool {
+pub fn is_fresh(expiration: jiff::Timestamp, now: jiff::Timestamp, lifetime_secs: i64) -> bool {
     now + refresh_buffer(lifetime_secs) < expiration
 }
 
@@ -98,8 +96,8 @@ impl CredentialProcessOutput {
     /// session configured to last `lifetime_secs` (see [`is_fresh`]).
     pub fn is_valid(&self, lifetime_secs: i64) -> bool {
         if let Some(ref expiration) = self.expiration {
-            if let Ok(exp_time) = DateTime::parse_from_rfc3339(expiration) {
-                return is_fresh(exp_time.with_timezone(&Utc), Utc::now(), lifetime_secs);
+            if let Ok(exp_time) = expiration.parse::<jiff::Timestamp>() {
+                return is_fresh(exp_time, jiff::Timestamp::now(), lifetime_secs);
             }
         }
         false
@@ -183,7 +181,7 @@ pub struct Credentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
-    pub expiration: Option<DateTime<Utc>>,
+    pub expiration: Option<jiff::Timestamp>,
 }
 
 impl Drop for Credentials {
@@ -201,7 +199,7 @@ impl Credentials {
     /// session configured to last `lifetime_secs` (see [`is_fresh`]).
     pub fn is_valid(&self, lifetime_secs: i64) -> bool {
         self.expiration
-            .is_some_and(|exp_time| is_fresh(exp_time, Utc::now(), lifetime_secs))
+            .is_some_and(|exp_time| is_fresh(exp_time, jiff::Timestamp::now(), lifetime_secs))
     }
 }
 
@@ -215,7 +213,7 @@ impl From<Credentials> for CredentialProcessOutput {
             access_key_id: std::mem::take(&mut creds.access_key_id),
             secret_access_key: std::mem::take(&mut creds.secret_access_key),
             session_token: creds.session_token.take(),
-            expiration: creds.expiration.map(|t| t.to_rfc3339()),
+            expiration: creds.expiration.map(|t| t.to_string()),
         }
     }
 }
@@ -227,7 +225,7 @@ impl From<&Credentials> for CredentialProcessOutput {
             access_key_id: creds.access_key_id.clone(),
             secret_access_key: creds.secret_access_key.clone(),
             session_token: creds.session_token.clone(),
-            expiration: creds.expiration.map(|t| t.to_rfc3339()),
+            expiration: creds.expiration.map(|t| t.to_string()),
         }
     }
 }
@@ -239,11 +237,10 @@ impl From<CredentialProcessOutput> for Credentials {
             access_key_id: std::mem::take(&mut output.access_key_id),
             secret_access_key: std::mem::take(&mut output.secret_access_key),
             session_token: output.session_token.take(),
-            expiration: output.expiration.as_deref().and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|d| d.with_timezone(&Utc))
-            }),
+            expiration: output
+                .expiration
+                .as_deref()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok()),
         }
     }
 }
@@ -264,9 +261,10 @@ mod tests {
             (0, false),
             (-60, false),
         ] {
-            let expiration = Utc::now() + chrono::Duration::seconds(seconds_remaining);
+            let expiration =
+                jiff::Timestamp::now() + jiff::SignedDuration::from_secs(seconds_remaining);
             let output = CredentialProcessOutput::new("test-key", "test-secret")
-                .with_expiration(expiration.to_rfc3339());
+                .with_expiration(expiration.to_string());
             let stored = Credentials::from(output.clone());
             assert_eq!(output.is_valid(3600), expected_fresh, "{seconds_remaining}");
             assert_eq!(stored.is_valid(3600), expected_fresh, "{seconds_remaining}");
@@ -311,12 +309,12 @@ mod tests {
 
     #[test]
     fn test_is_valid() {
-        let future = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let future = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let output =
             CredentialProcessOutput::new("AKIAIOSFODNN7EXAMPLE", "secret").with_expiration(future);
         assert!(output.is_valid(3600));
 
-        let past = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)).to_string();
         let output =
             CredentialProcessOutput::new("AKIAIOSFODNN7EXAMPLE", "secret").with_expiration(past);
         assert!(!output.is_valid(3600));
@@ -328,7 +326,7 @@ mod tests {
 
     #[test]
     fn refresh_buffer_scales_with_short_session_durations() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         for (duration, buffer) in SESSION_BUFFERS {
             let lifetime = i64::from(duration);
             for (seconds_remaining, expected_fresh) in [
@@ -339,7 +337,7 @@ mod tests {
                 (0, false),
                 (-60, false),
             ] {
-                let expiration = now + chrono::Duration::seconds(seconds_remaining);
+                let expiration = now + jiff::SignedDuration::from_secs(seconds_remaining);
                 assert_eq!(
                     is_fresh(expiration, now, lifetime),
                     expected_fresh,
@@ -348,7 +346,7 @@ mod tests {
             }
         }
         for lifetime in [0, -1] {
-            assert_eq!(refresh_buffer(lifetime), chrono::Duration::zero());
+            assert_eq!(refresh_buffer(lifetime), jiff::SignedDuration::ZERO);
         }
     }
 
@@ -364,9 +362,10 @@ mod tests {
                 (buffer - 1, false),
                 (-60, false),
             ] {
-                let expiration = Utc::now() + chrono::Duration::seconds(seconds_remaining);
+                let expiration =
+                    jiff::Timestamp::now() + jiff::SignedDuration::from_secs(seconds_remaining);
                 let output = CredentialProcessOutput::new("test-key", "test-secret")
-                    .with_expiration(expiration.to_rfc3339());
+                    .with_expiration(expiration.to_string());
                 let label = format!("duration {duration}, {seconds_remaining}s remaining");
                 assert_eq!(output.is_valid(lifetime), expected_fresh, "{label}");
                 assert_eq!(
@@ -397,5 +396,56 @@ mod tests {
                 cache.clear().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn expirations_stored_by_earlier_versions_still_parse() {
+        // Up to 1.0.x, expirations were written with chrono's `to_rfc3339`,
+        // which uses a `+00:00` offset and may carry fractional seconds.
+        let want = "2026-12-20T13:56:25Z".parse::<jiff::Timestamp>().unwrap();
+        for stored in [
+            "2026-12-20T13:56:25+00:00",
+            "2026-12-20T13:56:25.250+00:00",
+            "2026-12-20T20:56:25+07:00",
+            "2026-12-20T13:56:25Z",
+        ] {
+            let creds = Credentials::from(
+                CredentialProcessOutput::new("test-key", "test-secret").with_expiration(stored),
+            );
+            let parsed = creds.expiration.expect(stored);
+            assert_eq!(parsed.as_second(), want.as_second(), "{stored}");
+        }
+    }
+
+    #[test]
+    fn malformed_stored_expirations_are_rejected() {
+        // A local time, a bare date or trailing text is not a valid instant:
+        // the credentials are treated as having no usable expiration (stale),
+        // never as valid until some guessed time.
+        for stored in [
+            "2026-12-20T13:56:25",
+            "2026-12-20",
+            "2026-12-20T13:56:25Zjunk",
+        ] {
+            assert!(stored.parse::<jiff::Timestamp>().is_err(), "{stored}");
+            let output =
+                CredentialProcessOutput::new("test-key", "test-secret").with_expiration(stored);
+            assert!(!output.is_valid(3600), "{stored}");
+            let creds = Credentials::from(output);
+            assert!(creds.expiration.is_none(), "{stored}");
+            assert!(!creds.is_valid(3600), "{stored}");
+        }
+    }
+
+    #[test]
+    fn expiration_is_written_in_utc() {
+        let creds = Credentials {
+            access_key_id: "test-key".to_string(),
+            secret_access_key: "test-secret".to_string(),
+            session_token: None,
+            expiration: Some("2026-12-20T20:56:25+07:00".parse().unwrap()),
+        };
+        let output = CredentialProcessOutput::from(&creds);
+        assert_eq!(output.expiration(), Some("2026-12-20T13:56:25Z"));
     }
 }

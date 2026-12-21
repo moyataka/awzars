@@ -1,7 +1,10 @@
 [package]
 name = "awzars"
-version = "1.0.6"
+version = "1.1.0"
 edition = "2021"
+# Lowest toolchain that builds the locked dependency set: the AWS SDK crates
+# declare 1.94.1 (awzars itself needs 1.89 for File::try_lock).
+rust-version = "1.94.1"
 authors = ["paul <awzars.net141@passmail.net>"]
 license = "MIT"
 description = "Modern Rust-based Azure AD to AWS credential federation"
@@ -26,6 +29,8 @@ tokio = { version = "1.40", default-features = false, features = [
 
 # CLI argument parsing
 clap = { version = "4.5", features = ["derive", "color", "env"] }
+# Shell completion scripts for `awzars completions` (default features only).
+clap_complete = "4.6"
 
 # Browser automation
 chromiumoxide = { version = "0.9", default-features = false }
@@ -56,8 +61,8 @@ keyring = { version = "3.6", default-features = false, features = [
 ] }
 
 # TUI
-ratatui = "0.29"
-crossterm = { version = "0.28", features = ["event-stream"] }
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
 
 # Serialization
 serde = { version = "1.0.210", features = ["derive"] }
@@ -69,11 +74,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 # SAML/XML parsing
 roxmltree = "0.21"
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1.0"
 
 # Date/time
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "1"
 
 # Error handling
 thiserror = "2.0"
@@ -88,9 +93,12 @@ directories = "6.0"
 # Secure memory
 zeroize = { version = "1.8", features = ["derive"] }
 
+# Defer interruption until browser and terminal cleanup completes.
+signal-hook = "0.4"
+
 # Cookie store encryption
 chacha20poly1305 = "0.10"
-getrandom = "0.2"
+getrandom = "0.4"
 
 # URL parsing/validation
 url = "2"
@@ -115,15 +123,19 @@ tempfile = "3.9"
 
 # Per-profile password lock: Argon2id for verifier hashing.
 argon2 = "0.5"
+# Pinned exactly: it decides what the AI-consent gate treats as an agent.
+is-ai-agent = "=0.10.0"
 # Session unlock tokens: fingerprint of the lock verifier they were minted
 # under. Same major as the copy already pulled in by aws-sigv4.
 sha2 = "0.11"
+hmac = "0.13"
 
 # Per-profile password lock: getsid() / kill(sid, 0) for session-scoped unlock tokens.
 # `term` adds termios bindings used to disable ECHO when reading a password
 # from /dev/tty (credential-process can't use dialoguer because AWS CLI pipes
 # the subprocess stderr that dialoguer reads from).
-nix = { version = "0.30", default-features = false, features = ["process", "signal", "term"] }
+# `poll` exposes select(), used for interruptible terminal input on Linux and macOS.
+nix = { version = "0.30", default-features = false, features = ["process", "signal", "term", "poll"] }
 
 # macOS: proc_pidinfo() for the unlock-scope ancestry walk (no /proc there).
 [target.'cfg(target_os = "macos")'.dependencies]

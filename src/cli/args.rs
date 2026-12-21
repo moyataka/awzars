@@ -58,6 +58,10 @@ pub enum Command {
         #[arg(long, value_parser = parse_session_duration)]
         session_duration: Option<i32>,
 
+        /// Inline STS session policy JSON file; issues fresh credentials without caching them
+        #[arg(long, value_name = "FILE")]
+        session_policy: Option<std::path::PathBuf>,
+
         /// Run browser in headless mode
         #[arg(long)]
         headless: bool,
@@ -153,6 +157,72 @@ pub enum Command {
         allow_insecure_remote_chrome: bool,
     },
 
+    /// Issue a 15-minute AWS session for one configured, approved read capability
+    ReadOnly {
+        /// Target alias from this profile's read_only.targets configuration
+        #[arg(long)]
+        target: crate::auth::aws::read_only::TargetName,
+
+        /// Reviewed capability enabled for this target (not a Kubernetes boundary)
+        #[arg(long, value_enum)]
+        capability: crate::auth::aws::read_only::ReadOnlyCapability,
+
+        /// Authenticate an enrolled MCP client using its secret on stdin
+        #[arg(long)]
+        client: Option<crate::auth::mcp::McpClientName>,
+        /// Approved service/API identifier from read-catalog; required for aws-read
+        #[arg(long)]
+        aws_operation: Option<crate::auth::aws::read_only::ApprovedAwsOperation>,
+
+        /// Allow printing the session's secret keys to a terminal (default: refused
+        /// unless stdout is redirected or piped)
+        #[arg(long, conflicts_with = "client")]
+        show_secrets: bool,
+    },
+
+    /// Inspect the pinned AWS read catalog without credentials or cloud access
+    ReadCatalog {
+        #[arg(long, conflicts_with = "aws_operation")]
+        service: Option<String>,
+        #[arg(long)]
+        aws_operation: Option<crate::auth::aws::read_only::ApprovedAwsOperation>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+
+    /// Enroll an MCP client for approved reads while normal access stays locked
+    EnrollMcp {
+        #[arg(long)]
+        client: crate::auth::mcp::McpClientName,
+        #[arg(long)]
+        target: crate::auth::aws::read_only::TargetName,
+        /// Repeat for each capability to grant
+        #[arg(long, value_enum, required = true)]
+        capability: Vec<crate::auth::aws::read_only::ReadOnlyCapability>,
+        /// New absolute file path for the client secret (0600); never overwritten
+        #[arg(
+            long,
+            required_unless_present = "secret_stdout",
+            conflicts_with = "secret_stdout"
+        )]
+        secret_file: Option<std::path::PathBuf>,
+        /// Send the secret to captured stdout after saving the grant (for MCP keyring setup)
+        #[arg(long)]
+        secret_stdout: bool,
+    },
+
+    /// Explicitly enable or disable MCP registration and restricted issuance
+    SetMcpAccess {
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+
+    /// Revoke an MCP client's ability to obtain new sessions
+    RevokeMcp {
+        #[arg(long)]
+        client: crate::auth::mcp::McpClientName,
+    },
+
     /// Clear cached credentials for the current profile
     ClearCache {
         /// Skip the confirmation prompt
@@ -212,6 +282,13 @@ pub enum Command {
 
     /// Lock the profile in this terminal session (drops the unlock token).
     Lock,
+
+    /// Print a shell completion script to stdout
+    Completions {
+        /// Shell to generate the script for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -227,6 +304,7 @@ pub struct LoginArgs {
     pub azure_app: Option<String>,
     pub role_arn: Option<String>,
     pub session_duration: Option<i32>,
+    pub session_policy: Option<std::path::PathBuf>,
     pub headless: bool,
     pub no_sandbox: bool,
     pub force_refresh: bool,
@@ -259,6 +337,7 @@ impl LoginArgs {
                 azure_app,
                 role_arn,
                 session_duration,
+                session_policy,
                 headless,
                 no_sandbox,
                 force_refresh,
@@ -273,6 +352,7 @@ impl LoginArgs {
                 azure_app: azure_app.clone(),
                 role_arn: role_arn.clone(),
                 session_duration: *session_duration,
+                session_policy: session_policy.clone(),
                 headless: *headless,
                 no_sandbox: *no_sandbox,
                 force_refresh: *force_refresh,

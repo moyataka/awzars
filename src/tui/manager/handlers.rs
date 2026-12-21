@@ -12,7 +12,7 @@ use crate::tui::aws_config::{
     AwsProfileOp, SaveError,
 };
 use crate::tui::form::{AwsProfileForm, ProfileForm, AWS_IDX_SOURCE_PROFILE};
-use crate::tui::form_ops::{key_to_field_op, move_index, FieldOp};
+use crate::tui::form_ops::{key_to_field_op, FieldOp};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[cfg(test)]
@@ -45,11 +45,18 @@ impl ConfigManager {
 
     pub(super) fn handle_browse(&mut self, mods: KeyModifiers, code: KeyCode) -> Result<()> {
         match (mods, code) {
-            (KeyModifiers::CONTROL, KeyCode::Char('c'))
-            | (_, KeyCode::Char('q'))
-            | (_, KeyCode::Esc) => {
+            // Esc never quits, so pressing it once too often after leaving a
+            // form does not close the TUI. It clears an active filter.
+            (_, KeyCode::Esc) if !self.active_query().value.is_empty() => {
+                self.clear_search();
+            }
+            (_, KeyCode::Esc) => {
+                self.status = Some((StatusLevel::Info, "Press q to quit".into()));
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('c')) | (_, KeyCode::Char('q')) => {
                 return Err(AwzarsError::UserQuit);
             }
+            (_, KeyCode::Char('/')) => self.start_search(),
             (_, KeyCode::Char('?')) => {
                 self.show_help = true;
             }
@@ -108,30 +115,6 @@ impl ConfigManager {
         }
     }
 
-    // ---- Selection movement ----
-
-    pub(super) fn move_awzars_selection(&mut self, delta: i32) {
-        let len = self.profile_names.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.awzars_list_state.selected().unwrap_or(0);
-        let new = move_index(current, delta, len);
-        self.awzars_list_state.select(Some(new));
-        self.awzars_selected = new;
-    }
-
-    pub(super) fn move_aws_selection(&mut self, delta: i32) {
-        let len = self.aws_profiles.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.aws_list_state.selected().unwrap_or(0);
-        let new = move_index(current, delta, len);
-        self.aws_list_state.select(Some(new));
-        self.aws_selected = new;
-    }
-
     // ---- Awzars CRUD ----
 
     fn start_add_awzars(&mut self) {
@@ -144,7 +127,7 @@ impl ConfigManager {
     }
 
     fn start_clone_awzars(&mut self) {
-        let name = match self.profile_names.get(self.awzars_selected) {
+        let name = match self.selected_awzars_name() {
             Some(n) => n.clone(),
             None => {
                 self.status = Some((StatusLevel::Warning, "No profile selected to clone".into()));
@@ -170,10 +153,10 @@ impl ConfigManager {
     }
 
     fn start_edit_awzars(&mut self) {
-        if let Some(name) = self.profile_names.get(self.awzars_selected) {
-            if let Ok(profile) = self.config.get_profile(name) {
+        if let Some(name) = self.selected_awzars_name().cloned() {
+            if let Ok(profile) = self.config.get_profile(&name) {
                 self.mode = Mode::EditAwzars;
-                self.form = Some(ProfileForm::from_profile(name, profile));
+                self.form = Some(ProfileForm::from_profile(&name, profile));
                 self.status = Some((
                     StatusLevel::Info,
                     "Edit awzars profile — Ctrl+S save, Esc cancel".into(),
@@ -183,7 +166,7 @@ impl ConfigManager {
     }
 
     fn start_delete_awzars(&mut self) {
-        if let Some(name) = self.profile_names.get(self.awzars_selected).cloned() {
+        if let Some(name) = self.selected_awzars_name().cloned() {
             self.mode = Mode::DeleteConfirm {
                 target: name,
                 is_awzars: true,
@@ -204,7 +187,16 @@ impl ConfigManager {
             Ok((name, mut profile)) => {
                 // Read config.toml again right before writing and change only
                 // this profile, so changes made outside the TUI since it was
-                // loaded are kept. The re-read is best effort: no file lock.
+                // loaded are kept. The update lock keeps an MCP management
+                // command or `configure` from writing in between.
+                let update_guard = match crate::cli::commands::mcp_client::management_update_guard()
+                {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        self.status = Some((StatusLevel::Error, format!("Not saved: {}", e)));
+                        return;
+                    }
+                };
                 let mut updated_config = match crate::config::Config::load() {
                     Ok(config) => config,
                     Err(e) => {
@@ -237,14 +229,44 @@ impl ConfigManager {
                     .cloned();
 
                 if let Some(ref prev) = prev_profile {
+                    profile.extra = prev.extra.clone();
+                    profile.azure.extra = prev.azure.extra.clone();
                     profile.lock_verifier = prev.lock_verifier.clone();
+                    if prev.lock_verifier.is_some() {
+                        profile.allow_ai = false;
+                    }
                     profile.lock_ttl_hours = prev.lock_ttl_hours;
                     profile.lock_ai_markers = prev.lock_ai_markers.clone();
+                    profile.read_only = prev.read_only.clone();
+                    profile.mcp_readonly_accessible = prev.mcp_readonly_accessible;
+                }
+
+                // Persistent AI consent must come from a human. When this TUI
+                // itself runs under an AI agent, refuse to switch it on; an
+                // already-granted consent is left as it is.
+                let ai_consent_refused = if profile.allow_ai
+                    && !prev_profile.as_ref().is_some_and(|prev| prev.allow_ai)
+                {
+                    crate::auth::lock::detect_ai_context(&profile)
+                } else {
+                    None
+                };
+                if ai_consent_refused.is_some() {
+                    profile.allow_ai = false;
                 }
 
                 let identity_changed = prev_profile
                     .as_ref()
                     .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
+                    .unwrap_or(false);
+                let consent_cleared = prev_profile
+                    .as_ref()
+                    .map(|prev| {
+                        crate::config::cleanup::drop_ai_consent_on_identity_change(
+                            prev,
+                            &mut profile,
+                        )
+                    })
                     .unwrap_or(false);
 
                 updated_config.set_profile(&name, profile);
@@ -253,12 +275,26 @@ impl ConfigManager {
                     return;
                 }
                 self.config = updated_config;
+                drop(update_guard);
 
                 // Wipe stale cached/keyring STS credentials so the next
                 // `credential-process` call re-authenticates against the
                 // current profile rather than returning a session minted for
                 // the previous role / tenant / app id.
                 let mut warnings: Vec<String> = Vec::new();
+                if let Some(marker) = ai_consent_refused {
+                    warnings.push(format!(
+                        "{}: allow AI was not turned on because an AI agent was detected ({}); \
+                         enable it from a terminal without an AI agent",
+                        name, marker
+                    ));
+                }
+                if consent_cleared {
+                    warnings.push(format!(
+                        "{}: persistent AI consent turned off because the tenant, app or role changed",
+                        name
+                    ));
+                }
                 if identity_changed {
                     warnings.extend(
                         crate::config::cleanup::invalidate_cached_credentials(&name)
@@ -275,12 +311,13 @@ impl ConfigManager {
                     Some((
                         StatusLevel::Warning,
                         format!(
-                            "Profile '{}' saved (credential cache cleanup warnings: {})",
+                            "Profile '{}' saved (warnings: {})",
                             name,
                             warnings.join("; ")
                         ),
                     ))
                 };
+                self.note_hidden_by_filter(&name, Tab::Awzars);
                 // Brand-new profile? Offer a password lock now so the user
                 // doesn't have to remember to run `awzars set-password` later.
                 self.mode = if was_add {
@@ -309,15 +346,14 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// Rebuild the list after a save and select `focus_name`; if the
+    /// filter hides it, keep the profile that was selected before.
     fn refresh_awzars_list(&mut self, focus_name: &str) {
+        let previous = self.selected_awzars_name().cloned();
         self.profile_names = self.config.profiles.keys().cloned().collect();
         self.profile_names.sort();
-        self.awzars_selected = self
-            .profile_names
-            .iter()
-            .position(|n| n == focus_name)
-            .unwrap_or(0);
-        self.awzars_list_state.select(Some(self.awzars_selected));
+        self.awzars_selected = 0;
+        self.focus_awzars(&[Some(focus_name.to_string()), previous]);
     }
 
     // ---- AWS CRUD ----
@@ -333,7 +369,7 @@ impl ConfigManager {
     }
 
     fn start_edit_aws(&mut self) {
-        if let Some(entry) = self.aws_profiles.get(self.aws_selected).cloned() {
+        if let Some(entry) = self.selected_aws_entry().cloned() {
             let profiles = self.profile_names.clone();
             let aws_names = self
                 .aws_profiles
@@ -351,7 +387,7 @@ impl ConfigManager {
     }
 
     fn start_delete_aws(&mut self) {
-        if let Some(entry) = self.aws_profiles.get(self.aws_selected).cloned() {
+        if let Some(entry) = self.selected_aws_entry().cloned() {
             if !entry.uses_awzars {
                 self.status = Some((
                     StatusLevel::Warning,
@@ -400,30 +436,33 @@ impl ConfigManager {
             &result,
             format!("AWS profile '{}' saved", saved_name),
         ));
+        if result.is_ok() {
+            self.note_hidden_by_filter(&saved_name, Tab::AwsConfig);
+        }
     }
 
     fn selected_aws_name(&self) -> String {
-        self.aws_profiles
-            .get(self.aws_selected)
+        self.selected_aws_entry()
             .map(|entry| entry.name.clone())
             .unwrap_or_default()
     }
 
+    /// Reload the AWS list and select `focus_name`; if the filter hides it,
+    /// keep the profile that was selected before.
     fn refresh_aws_list(&mut self, focus_name: &str) {
+        let previous = self.selected_aws_entry().map(|entry| entry.name.clone());
         self.aws_data = load_aws_integration(self.config.aws_config_path.as_deref());
         self.aws_profiles = self.aws_data.all_profiles.clone();
-        self.aws_selected = self
-            .aws_profiles
-            .iter()
-            .position(|p| p.name == focus_name)
-            .unwrap_or(0);
-        self.aws_list_state.select(Some(self.aws_selected));
+        self.aws_selected = 0;
+        self.focus_aws(&[Some(focus_name.to_string()), previous]);
     }
 
     // ---- Link picker ----
 
     fn start_link_picker(&mut self) {
-        if !self.profile_names.is_empty() {
+        if self.selected_aws_entry().is_none() {
+            self.status = Some((StatusLevel::Warning, "No AWS profile selected".into()));
+        } else if !self.profile_names.is_empty() {
             self.mode = Mode::LinkPicker;
             self.link_picker_selected = 0;
             self.link_picker_state.select(Some(0));
@@ -462,7 +501,7 @@ impl ConfigManager {
     }
 
     fn apply_link(&mut self) {
-        let aws_entry = match self.aws_profiles.get(self.aws_selected) {
+        let aws_entry = match self.selected_aws_entry() {
             Some(e) => e.clone(),
             None => return,
         };
@@ -581,12 +620,9 @@ impl ConfigManager {
                             }
                             self.profile_names = self.config.profiles.keys().cloned().collect();
                             self.profile_names.sort();
-                            if self.awzars_selected >= self.profile_names.len()
-                                && !self.profile_names.is_empty()
-                            {
-                                self.awzars_selected = self.profile_names.len() - 1;
-                            }
-                            self.awzars_list_state.select(Some(self.awzars_selected));
+                            // The row stays put, so the next profile moves
+                            // up into it (or the last row is selected).
+                            self.focus_awzars(&[]);
 
                             let orphans = report.orphaned_aws_profiles;
                             let warnings = report.warnings;
@@ -653,10 +689,7 @@ impl ConfigManager {
     fn refresh_aws_list_after_delete(&mut self) {
         self.aws_data = load_aws_integration(self.config.aws_config_path.as_deref());
         self.aws_profiles = self.aws_data.all_profiles.clone();
-        if self.aws_selected >= self.aws_profiles.len() && !self.aws_profiles.is_empty() {
-            self.aws_selected = self.aws_profiles.len() - 1;
-        }
-        self.aws_list_state.select(Some(self.aws_selected));
+        self.focus_aws(&[]);
     }
 
     pub(super) fn handle_unsaved_confirm(&mut self, code: KeyCode, is_awzars: bool) -> Result<()> {
@@ -668,12 +701,10 @@ impl ConfigManager {
                 } else {
                     self.save_aws_form();
                 }
-                // If save failed, mode stays in the form; otherwise back to browse
-                if !matches!(
-                    self.mode,
-                    Mode::EditAwzars | Mode::AddAwzars | Mode::EditAws | Mode::AddAws
-                ) {
-                    // save succeeded, mode is already Browse
+                // A failed save keeps the form: go back to it, with the
+                // error in the status line, so it can be corrected.
+                if matches!(self.mode, Mode::UnsavedConfirm { .. }) {
+                    self.mode = self.form_mode(is_awzars);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -688,32 +719,35 @@ impl ConfigManager {
             }
             KeyCode::Esc => {
                 // Cancel — go back to editing
-                if is_awzars {
-                    self.mode = if self
-                        .form
-                        .as_ref()
-                        .is_some_and(|f| f.original_name.is_some())
-                    {
-                        Mode::EditAwzars
-                    } else {
-                        Mode::AddAwzars
-                    };
-                } else {
-                    self.mode = if self
-                        .aws_form
-                        .as_ref()
-                        .is_some_and(|f| f.original_name.is_some())
-                    {
-                        Mode::EditAws
-                    } else {
-                        Mode::AddAws
-                    };
-                }
+                self.mode = self.form_mode(is_awzars);
                 self.status = None;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The edit or add mode of the open awzars or AWS form.
+    fn form_mode(&self, is_awzars: bool) -> Mode {
+        if is_awzars {
+            if self
+                .form
+                .as_ref()
+                .is_some_and(|f| f.original_name.is_some())
+            {
+                Mode::EditAwzars
+            } else {
+                Mode::AddAwzars
+            }
+        } else if self
+            .aws_form
+            .as_ref()
+            .is_some_and(|f| f.original_name.is_some())
+        {
+            Mode::EditAws
+        } else {
+            Mode::AddAws
+        }
     }
 
     // ---- Awzars form handling ----
@@ -728,21 +762,43 @@ impl ConfigManager {
         };
 
         if form.is_editing() {
+            // Ctrl+S and Ctrl+D work while a field is edited too: Ctrl+S
+            // keeps the text typed so far and saves, Ctrl+D clears the field.
+            match (mods, code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('s')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.finish_edit();
+                    }
+                    self.save_awzars_form();
+                    return Ok(());
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.apply(FieldOp::Clear);
+                    }
+                    form.update_region_suggestions();
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             // Check if we should intercept for region autocomplete
             if form.has_region_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_region_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_region_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_region_suggestion(1);
                         return Ok(());
                     }
@@ -837,21 +893,45 @@ impl ConfigManager {
         };
 
         if form.is_editing() {
+            // Ctrl+S and Ctrl+D work while a field is edited too: Ctrl+S
+            // keeps the text typed so far and saves, Ctrl+D clears the field.
+            match (mods, code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('s')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.finish_edit();
+                    }
+                    self.save_aws_form();
+                    return Ok(());
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.apply(FieldOp::Clear);
+                    }
+                    form.update_suggestions();
+                    form.update_source_suggestions();
+                    form.update_region_suggestions();
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             // Check if we should intercept for credential_process autocomplete
             if form.has_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_suggestion(1);
                         return Ok(());
                     }
@@ -862,18 +942,20 @@ impl ConfigManager {
             // Check if we should intercept for source_profile autocomplete
             if form.has_source_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_source_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_source_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_source_suggestion(1);
                         return Ok(());
                     }
@@ -884,18 +966,20 @@ impl ConfigManager {
             // Check if we should intercept for region autocomplete
             if form.has_region_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_region_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_region_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_region_suggestion(1);
                         return Ok(());
                     }
@@ -969,15 +1053,17 @@ impl ConfigManager {
                 form.move_focus(1);
             }
             (_, KeyCode::Enter) => {
-                // Clear source_profile field before editing so autocomplete shows all profiles
+                // source_profile keeps its value and lists every profile,
+                // the current one highlighted, so Enter or Tab leaves it as is.
                 let is_source = form.focused_is(AWS_IDX_SOURCE_PROFILE);
                 if let Some(field) = form.focused_field_mut() {
                     field.start_edit();
-                    if is_source {
-                        field.apply(FieldOp::Clear);
-                    }
                     form.update_suggestions();
-                    form.update_source_suggestions();
+                    if is_source {
+                        form.show_all_source_suggestions();
+                    } else {
+                        form.update_source_suggestions();
+                    }
                 }
             }
             _ => {}

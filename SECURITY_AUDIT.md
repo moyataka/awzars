@@ -2,14 +2,14 @@
 
 | Field | Value |
 |---|---|
-| Last updated | 2026-06-15 |
+| Last updated | 2026-12-20 |
 | Scope | Rust CLI for Azure AD to AWS SAML federation |
 | Method | Manual review of credential, cookie, config, browser, SAML, lock, and AWS config paths |
 | Out of scope | Chromium runtime exploitation; rustls/ring/aws-lc-rs primitives |
 
 ## Summary
 
-No current critical, high, medium, or low exploitable issues were identified in the reviewed tree. No hard-coded secrets, command injection paths, cleartext persisted AWS credentials, or SQL injection paths were found. The only `unsafe` Rust is the small, `SAFETY`-commented macOS FFI in `src/auth/lock.rs` (`proc_pidinfo`, `sysctlbyname`).
+No current critical, high, medium, or low exploitable issues were identified in the reviewed tree. No hard-coded secrets, command injection paths, cleartext persisted AWS credentials, or SQL injection paths were found. The only `unsafe` Rust is small, `SAFETY`-commented libc FFI: `proc_pidinfo` and `sysctlbyname` (macOS) in `src/auth/lock.rs`, and `setrlimit(RLIMIT_CORE)` plus Linux-only `prctl(PR_SET_DUMPABLE)` in `src/auth/mcp.rs` (whose tests also call `getrlimit` and `prctl`).
 
 Current residual risks are accepted by the project threat model and documented below.
 
@@ -68,14 +68,24 @@ Residual risks, accepted:
 - **Ancestry trust** (the `sid-` walk). The walk reads ancestor `/proc/<pid>/stat` (ppid / session / tty_nr) on Linux, or `proc_pidinfo` (ppid / controlling tty) plus `getsid` on macOS. A same-UID actor could craft a process tree to steer which session is selected, but a same-UID actor can already read the unlock token and the OS keyring directly, so this grants no new capability. The walk is bounded (32 hops) and falls back to `getsid(0)` when no ancestor owns a tty.
 - **`AWZARS_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` keys.** Both become a filename component. `AWZARS_SESSION_ID` is validated `[A-Za-z0-9_]{1,64}` (no separators, no `.`/`..` traversal, `-`-free so `<scope_key>-<profile>` splits unambiguously; a malformed value is ignored with a warning); `CLAUDE_CODE_SESSION_ID` is sanitized to its alphanumerics before use. Neither `claude-` nor `env-` tokens carry a session-leader PID, so they lose the start-time PID-reuse binding (L-2) and `kill(0)` liveness — they rely on the TTL, the boot binding and the tmpfs logout reap.
 
+### L-10 — Restricted-session grants are a lock-gate exemption held in local config
+
+`src/config/read_only/clients.rs`, `src/cli/commands/read_only.rs`, `src/auth/aws/read_only/`
+
+`read-only --client NAME` authenticates an enrolled secret read from stdin and, by design, skips the password and AI gates so a separate MCP server can obtain restricted sessions while normal access stays locked. Grants live in `config.toml`. Each grant's binding to the profile, source identity, lock state and target settings, and to the grant's own client name, capabilities and secret verifier, is an HMAC-SHA256 keyed by a per-profile OS-keychain item (`mcp_binding_key`), created on first enrollment and recording the config file it serves. A grant written into `config.toml` by hand, a binding copied onto another client or secret verifier, widened capabilities, or a different config selected with `--config-dir` / `AWZARS_CONFIG_DIR` do not verify. `delete-profile` removes the key.
+
+Residual risk, accepted as the L-8 class: a same-UID actor that can edit the real `config.toml` and drive `enroll-mcp` from a terminal can create a grant, just as it can change tenant, role and lock metadata. AI agents should not be allowed to run `awzars enroll-mcp`, `awzars set-mcp-access` or `awzars read-only` through their own tools; only the MCP server should call `read-only --client`. A lock-integrity design that keeps grant and lock state out of reach of config edits is a candidate for a later release.
+
+`aws-read` limits: the catalog excludes writes, permission and tagging actions, unmapped operations and reads known to return credentials, keys, plaintext configuration or raw data. That last filter is best effort, since many AWS reads return whatever an account stores. The effective limit is each target's `aws_read_operations` list (an empty list allows nothing) and, where set, `aws_read_resources`. Optional permissions such as `logs:Unmask` are never granted, and sessions that use `apigateway:GET` are denied the API key paths. The catalog's SHA-256 is pinned in a unit test and CI checks it against the generator's rules.
+
 ## Positive Controls
 
 - AWS STS credentials are stored in the OS keyring and in process memory only.
 - Browser cookies are stored as `cookies.enc` using ChaCha20-Poly1305 and keyring-backed versioned keys.
 - SAML assertions are size-capped, namespace-scoped, issuer/audience/time/recipient checked, and wrapped in `Zeroizing<String>`.
-- Remote Chrome requires `wss://` by default; `ws://` requires an explicit insecure flag. (The WebSocket client is currently built without TLS support, so `wss://` cannot connect yet and remote Chrome needs `ws://` with that flag.)
+- Remote Chrome requires `wss://` by default; `ws://` requires an explicit insecure flag. The persisted profile setting allows `ws://` only to loopback hosts. (The WebSocket client is currently built without TLS support, so `wss://` cannot connect yet and remote Chrome needs `ws://` with that flag.)
 - Session unlock tokens (format v2) are bound to the profile's current lock verifier and to the current boot; older tokens are refused. Setting, changing or removing the password, or deleting the profile, removes the profile's tokens in every session scope.
-- File writes use atomic temp-file replacement with `O_EXCL | O_NOFOLLOW`; AWS config writes reject symlinked targets.
+- File writes go to a uniquely named temp file in the target's directory, created exclusively (`O_CREAT | O_EXCL`, via the `tempfile` crate), synced, then renamed over the target; AWS config writes reject symlinked targets.
 - CLI parsers validate profile names, tenant UUIDs, role ARNs, session duration, and app ID URI shape.
 - Panic handling wipes cached cookie keys and restores terminal state even with `panic = "abort"`.
 - Lock-gate password prompts read from `/dev/tty`, so they fire under AWS CLI's `credential_process` pipeline where stdio is captured. AI agents cannot self-answer: keystroke injection requires `TIOCSTI`, privileged on modern Linux kernels.

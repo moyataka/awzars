@@ -57,17 +57,24 @@ pub const TOGGLE_REMEMBER_ME: usize = 0;
 pub const TOGGLE_HEADLESS: usize = 1;
 pub const TOGGLE_NO_SANDBOX: usize = 2;
 pub const TOGGLE_ALLOW_INSECURE: usize = 3;
-pub const TOGGLE_COUNT: usize = 4;
+pub const TOGGLE_ALLOW_AI: usize = 4;
+pub const TOGGLE_COUNT: usize = 5;
 
 /// Toggle labels (indexed by TOGGLE_* constants)
-const TOGGLE_LABELS: [&str; TOGGLE_COUNT] =
-    ["Remember Me", "Headless", "No Sandbox", "Insecure Chrome"];
+const TOGGLE_LABELS: [&str; TOGGLE_COUNT] = [
+    "Remember Me",
+    "Headless",
+    "No Sandbox",
+    "Insecure Chrome",
+    "Allow AI by default",
+];
 
 /// Form state for editing/creating a profile
 pub struct ProfileForm {
+    password_locked: bool,
     /// Field definitions in display order
     pub fields: Vec<FormField>,
-    /// Toggle values: [remember_me, headless, no_sandbox, allow_insecure_remote_chrome]
+    /// Toggle values indexed by the TOGGLE_* constants.
     pub toggles: [Option<bool>; TOGGLE_COUNT],
     /// Index of the focused field
     pub focused: usize,
@@ -119,9 +126,11 @@ impl ProfileForm {
             profile.headless,
             profile.no_sandbox,
             profile.allow_insecure_remote_chrome,
+            Some(profile.allow_ai),
         ];
 
         Self {
+            password_locked: profile.lock_verifier.is_some(),
             fields,
             toggles,
             focused: IDX_TENANT,
@@ -142,6 +151,9 @@ impl ProfileForm {
         form.fields[IDX_NAME].value.clear();
         form.fields[IDX_NAME].cursor_pos = 0;
         form.original_name = None;
+        form.password_locked = false;
+        // Consent belongs to the source profile; the copy starts without it.
+        form.toggles[TOGGLE_ALLOW_AI] = Some(false);
         form.focused = IDX_NAME;
         form.original_values[IDX_NAME] = String::new();
         form
@@ -163,14 +175,17 @@ impl ProfileForm {
         ];
         let original_values = fields.iter().map(|f| f.value.clone()).collect();
 
+        let mut toggles = [None; TOGGLE_COUNT];
+        toggles[TOGGLE_ALLOW_AI] = Some(false);
         Self {
+            password_locked: false,
             fields,
-            toggles: [None; TOGGLE_COUNT],
+            toggles,
             focused: 0,
             toggle_focused: None,
             original_name: None,
             original_values,
-            original_toggles: [None; TOGGLE_COUNT],
+            original_toggles: toggles,
             region_suggestions: Vec::new(),
             region_suggestion_selected: 0,
         }
@@ -226,9 +241,17 @@ impl ProfileForm {
         );
     }
 
+    pub fn toggle_count(&self) -> usize {
+        if self.password_locked {
+            TOGGLE_ALLOW_AI
+        } else {
+            TOGGLE_COUNT
+        }
+    }
+
     /// Total navigable items (fields + toggles)
     pub fn total_items(&self) -> usize {
-        FIELD_COUNT + TOGGLE_COUNT
+        FIELD_COUNT + self.toggle_count()
     }
 
     /// Move focus up/down
@@ -292,6 +315,13 @@ impl ProfileForm {
     /// Toggle the currently focused toggle
     pub fn toggle_current(&mut self) {
         if let Some(idx) = self.toggle_focused {
+            if idx >= self.toggle_count() {
+                return;
+            }
+            if idx == TOGGLE_ALLOW_AI {
+                self.toggles[idx] = Some(!self.toggles[idx].unwrap_or(false));
+                return;
+            }
             self.toggles[idx] = match self.toggles[idx] {
                 None => Some(true),
                 Some(true) => Some(false),
@@ -380,6 +410,7 @@ impl ProfileForm {
                 Some(role_arn_val.clone())
             },
             session_duration,
+            ..Default::default()
         };
 
         let profile = Profile {
@@ -405,6 +436,10 @@ impl ProfileForm {
             lock_verifier: None,
             lock_ttl_hours: None,
             lock_ai_markers: None,
+            allow_ai: !self.password_locked && self.toggles[TOGGLE_ALLOW_AI].unwrap_or(false),
+            read_only: None,
+            mcp_readonly_accessible: false,
+            extra: Default::default(),
         };
 
         Ok((name, profile))
@@ -703,6 +738,23 @@ impl AwsProfileForm {
         self.source_suggestion_selected = 0;
     }
 
+    /// List every source_profile suggestion with the current value
+    /// highlighted, so opening the field shows all profiles without
+    /// clearing what is set.
+    pub fn show_all_source_suggestions(&mut self) {
+        let current = self
+            .fields
+            .get(AWS_IDX_SOURCE_PROFILE)
+            .map(|field| field.value.as_str())
+            .unwrap_or_default();
+        self.source_suggestion_selected = self
+            .aws_profile_names
+            .iter()
+            .position(|(name, _)| name == current)
+            .unwrap_or(0);
+        self.source_suggestions = self.aws_profile_names.clone();
+    }
+
     /// Accept the currently selected source_profile suggestion
     pub fn accept_source_suggestion(&mut self) {
         if let Some((name, _)) = self
@@ -959,6 +1011,7 @@ mod tests {
                 app_id_uri: "https://signin.aws.amazon.com/saml".to_string(),
                 default_role_arn: None,
                 session_duration: 3600,
+                ..Default::default()
             },
             region: Some("us-east-1".to_string()),
             role_arn: Some("arn:aws:iam::123456789012:role/MyRole".to_string()),
@@ -970,7 +1023,52 @@ mod tests {
             lock_verifier: None,
             lock_ttl_hours: None,
             lock_ai_markers: None,
+            allow_ai: false,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn password_locked_profiles_hide_and_reject_persistent_ai_consent() {
+        let mut profile = valid_profile();
+        profile.lock_verifier = Some("verifier".into());
+        profile.allow_ai = true;
+        let mut form = ProfileForm::from_profile("work", &profile);
+        assert_eq!(form.toggle_count(), TOGGLE_ALLOW_AI);
+        form.move_focus(100);
+        assert_eq!(form.toggle_focused, Some(TOGGLE_ALLOW_INSECURE));
+        form.toggle_focused = Some(TOGGLE_ALLOW_AI);
+        form.toggle_current();
+        assert!(!form.to_profile().unwrap().1.allow_ai);
+        assert_eq!(
+            ProfileForm::clone_from("work", &profile).toggle_count(),
+            TOGGLE_COUNT
+        );
+    }
+
+    #[test]
+    fn cloned_profiles_start_without_persistent_ai_consent() {
+        let mut profile = valid_profile();
+        profile.allow_ai = true;
+        let mut form = ProfileForm::clone_from("work", &profile);
+        form.fields[IDX_NAME].value = "copy".into();
+        assert!(!form.to_profile().unwrap().1.allow_ai);
+    }
+
+    #[test]
+    fn ai_default_toggle_round_trips_and_can_be_disabled() {
+        let mut profile = valid_profile();
+        profile.allow_ai = true;
+        let mut form = ProfileForm::from_profile("work", &profile);
+        assert!(!form.is_dirty());
+        assert!(form.to_profile().unwrap().1.allow_ai);
+        form.toggle_focused = Some(TOGGLE_ALLOW_AI);
+        form.toggle_current();
+        assert!(form.is_dirty());
+        assert!(!form.to_profile().unwrap().1.allow_ai);
+        form.toggle_current();
+        assert!(form.to_profile().unwrap().1.allow_ai);
+        assert!(!ProfileForm::new_empty().toggles[TOGGLE_ALLOW_AI].unwrap_or(false));
     }
 
     #[test]
@@ -1066,7 +1164,7 @@ mod tests {
         assert_eq!(form.focused, 1);
 
         form.move_focus(10); // Should clamp to last toggle
-        assert_eq!(form.toggle_focused, Some(TOGGLE_ALLOW_INSECURE));
+        assert_eq!(form.toggle_focused, Some(TOGGLE_ALLOW_AI));
 
         form.move_focus(-10); // Should clamp to 0
         assert_eq!(form.focused, 0);

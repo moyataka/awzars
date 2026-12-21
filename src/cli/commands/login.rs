@@ -1,5 +1,6 @@
 //! Login command implementation
 
+use crate::auth::aws::session_policy::SessionPolicy;
 use crate::auth::aws::sts::exchange_saml_for_credentials;
 use crate::auth::azure::saml::SamlAssertion;
 use crate::auth::credentials::CredentialRefreshGuard;
@@ -30,6 +31,7 @@ impl CredentialScope {
         if arguments.role_arn.is_some()
             || arguments.azure_tenant.is_some()
             || arguments.azure_app.is_some()
+            || arguments.session_policy.is_some()
         {
             Self::Request
         } else {
@@ -78,10 +80,11 @@ pub struct LoginParams {
     /// `region`; `None` defers to the AWS default chain, then `us-east-1`.
     pub region: Option<String>,
     pub session_duration: i32,
+    pub session_policy: Option<SessionPolicy>,
     pub headless: bool,
     pub no_sandbox: bool,
     pub remember_me: bool,
-    pub allow_insecure_remote_chrome: bool,
+    pub allow_insecure_remote_chrome: crate::browser::chromium::InsecureRemoteChrome,
 }
 
 /// Result of a successful login: credentials plus the role ARN that was
@@ -116,9 +119,12 @@ async fn sign_in(params: &LoginParams) -> Result<SamlSignIn> {
     // Extract SAML then close the browser immediately — avoids spurious CDP
     // warnings and prevents the AWS role-selection page from appearing live
     // alongside the terminal TUI selector.
-    let saml_result = authenticate(&mut browser, params).await;
+    let saml_result =
+        crate::util::interrupt::until_interrupted(authenticate(&mut browser, params)).await;
     browser.shutdown().await;
     let response = saml_result?;
+    // A signal during shutdown is deferred, not delivered: stop before STS.
+    crate::util::interrupt::check()?;
 
     let assertion = SamlAssertion::parse(&response, &params.tenant_id, &params.app_id_uri)?;
     Ok(SamlSignIn {
@@ -147,6 +153,7 @@ async fn exchange_for_credentials(
         &principal_arn,
         params.session_duration,
         params.region.clone(),
+        params.session_policy.as_ref(),
     )
     .await?;
 
@@ -160,26 +167,26 @@ async fn exchange_for_credentials(
 /// persistent user-data-dir and cookie-store-injection-into-temp-dir to
 /// avoid SingletonLock conflicts when another Chrome holds the profile.
 async fn launch_browser_for_login(params: &LoginParams) -> Result<AzureLoginBrowser> {
-    if params.headless && params.remember_me {
+    let use_cookie_store = AzureLoginBrowser::has_cookie_store(&params.profile_name);
+    if params.headless
+        && params.remember_me
+        && !use_cookie_store
+        && std::env::var("CHROME_REMOTE_URL").is_err()
+    {
         let chromium_dir = config::chromium_data_dir(&params.profile_name)?;
         if !chromium_dir.exists() {
             tracing::warn!(
                 "Headless mode requested, but no persistent browser session found at {}",
                 chromium_dir.display()
             );
-            tracing::warn!("Run `awzars login --remember-me` first to establish a session.");
+            tracing::warn!(
+                "Run `awzars login --profile {} --remember-me` first to establish a session.",
+                params.profile_name
+            );
         }
     }
 
-    // Use a cookie store from a prior remembered login if one exists,
-    // even if --remember-me was passed: a persistent user-data-dir would
-    // race with any other Chrome holding the profile via SingletonLock.
-    let use_cookie_store = AzureLoginBrowser::has_cookie_store(&params.profile_name);
-    let remember_me_for_launch = if use_cookie_store {
-        false
-    } else {
-        params.remember_me
-    };
+    let remember_me_for_launch = use_persistent_profile(use_cookie_store, params.remember_me);
 
     // SECURITY: tenant IDs are PII-adjacent (aid targeted phishing). Only the
     // first 8 chars appear in logs at any verbosity, so -vvv output is safe
@@ -199,6 +206,15 @@ async fn launch_browser_for_login(params: &LoginParams) -> Result<AzureLoginBrow
     .await?;
     browser.set_quiet(params.quiet);
     Ok(browser)
+}
+
+/// Whether Chrome launches with the profile's persistent user-data-dir.
+///
+/// A cookie store from a prior remembered login is used if one exists,
+/// even with remember-me: a persistent user-data-dir would race with any
+/// other Chrome holding the profile via SingletonLock.
+pub(crate) fn use_persistent_profile(has_cookie_store: bool, remember_me: bool) -> bool {
+    remember_me && !has_cookie_store
 }
 
 /// Drive the browser through Azure AD login and return the SAML response.
@@ -538,14 +554,32 @@ pub(super) fn persist_credentials(
     identity: &str,
 ) -> Result<()> {
     CacheHandle::new(profile)?.store(credentials, identity)?;
-    KeyringStorage::new(profile)?.store_credentials(credentials, identity)?;
+    if let Err(error) = KeyringStorage::new(profile)?.store_credentials(credentials, identity) {
+        tracing::warn!("{}", keyring_save_warning(&error));
+    }
     Ok(())
+}
+
+/// The warning for issued credentials the OS keyring could not save. The
+/// keyring error carries the platform's reason (for example a locked keychain
+/// or a refused access prompt), never the credential values.
+fn keyring_save_warning(error: &AwzarsError) -> String {
+    format!(
+        "Sign-in succeeded, but the OS keyring could not save the credentials. \
+         Returning them for this request; the next process may need to sign in again. \
+         Cause: {error}"
+    )
 }
 
 /// Execute the login command
 pub async fn execute(args: &Args) -> Result<()> {
     let login_args = LoginArgs::from_command(&args.command)
         .ok_or_else(|| AwzarsError::Config("Invalid command".to_string()))?;
+    let session_policy = login_args
+        .session_policy
+        .as_deref()
+        .map(SessionPolicy::from_file)
+        .transpose()?;
 
     // Load configuration
     let config = Config::load()?;
@@ -556,7 +590,17 @@ pub async fn execute(args: &Args) -> Result<()> {
     // not been explicitly approved. `--session-remember` persists the AI
     // consent answer for the rest of the terminal session; default is to
     // ask every invocation.
-    crate::auth::lock::enforce(&args.profile, profile, true, login_args.session_remember)?;
+    // Persistent AI consent covers the stored tenant, app and role only, so
+    // an override on the command line makes the gate ask again.
+    let identity_overridden = login_args.azure_tenant.is_some()
+        || login_args.azure_app.is_some()
+        || login_args.role_arn.is_some();
+    crate::auth::lock::enforce(
+        &args.profile,
+        &crate::auth::lock::gate_profile(profile, identity_overridden),
+        true,
+        login_args.session_remember,
+    )?;
 
     // A cache hit needs neither the refresh lock nor any prompt, so it never
     // waits behind another process's browser sign-in (#23).
@@ -615,12 +659,7 @@ pub async fn execute(args: &Args) -> Result<()> {
             .interact()
             .map_err(|e| AwzarsError::Dialog(e.to_string()))?;
 
-        // Save preference to profile config
-        let mut config = Config::load()?;
-        if let Ok(p) = config.get_profile_mut(&args.profile) {
-            p.remember_me = Some(answer);
-            config.save()?;
-        }
+        save_remember_me_preference(&args.profile, answer)?;
         answer
     };
 
@@ -636,14 +675,18 @@ pub async fn execute(args: &Args) -> Result<()> {
         role_arn,
         region: profile.region.clone(),
         session_duration: login_args.resolved_session_duration(&profile.azure),
+        session_policy,
         headless: login_args.headless,
         no_sandbox: login_args.resolved_no_sandbox(profile),
         remember_me,
-        allow_insecure_remote_chrome: login_args.allow_insecure_remote_chrome,
+        allow_insecure_remote_chrome: crate::browser::chromium::InsecureRemoteChrome::resolve(
+            login_args.allow_insecure_remote_chrome,
+            false,
+        ),
     };
 
     // Profile scope re-checks stored credentials once it holds the lock.
-    // Identity overrides (request scope) never read or write them, but still
+    // Identity overrides and session policies never read or write them, but still
     // hold the lock through the browser phase: it reads and may rotate the
     // profile's cookie keystore, a read-modify-write that must not interleave.
     let mut refresh_guard = Some(match credential_scope {
@@ -812,6 +855,12 @@ fn output_credentials(
         write_credentials_json(creds)?;
         return Ok(());
     }
+    if login_args.session_policy.is_some() && !quiet {
+        eprintln!(
+            "Session policy applies only to the credentials returned here. \
+             Normal profile access is unchanged."
+        );
+    }
     print_credentials(creds, login_args.output, login_args.show_secrets, quiet)
 }
 
@@ -819,11 +868,30 @@ fn output_credentials(
 ///
 /// Best-effort: callers log and continue on failure rather than fail the
 /// whole login (credentials are already cached at this point).
+///
+/// config.toml is read and written under the config update lock and only
+/// `role_arn` changes, so a `revoke-mcp`, `configure` or TUI save running
+/// at the same moment cannot be overwritten by this one.
 fn persist_picked_role(profile_name: &str, role_arn: &str) -> Result<()> {
+    let _update_guard = super::mcp_client::management_update_guard()?;
     let mut config = Config::load()?;
     let profile = config.get_profile_mut(profile_name)?;
     profile.role_arn = Some(role_arn.to_string());
     config.save()
+}
+
+/// Save the "Stay logged in?" answer onto the profile as it is on disk now,
+/// under the config update lock, changing only `remember_me`. Edits made
+/// while the prompt was open are kept. Nothing is saved if the profile was
+/// deleted meanwhile.
+fn save_remember_me_preference(profile_name: &str, remember_me: bool) -> Result<()> {
+    let _update_guard = super::mcp_client::management_update_guard()?;
+    let mut config = Config::load()?;
+    if let Ok(profile) = config.get_profile_mut(profile_name) {
+        profile.remember_me = Some(remember_me);
+        config.save()?;
+    }
+    Ok(())
 }
 
 fn print_credentials(
@@ -900,6 +968,49 @@ fn mask_secret(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_credentials_survive_a_keychain_write_failure() {
+        crate::storage::keyring::test_keychain::install();
+        let credentials = credentials("issued-before-storage-failure");
+        crate::storage::keyring::test_keychain::fail_writes(true);
+        persist_credentials(&credentials, "failed-keychain-write", "identity").unwrap();
+        crate::storage::keyring::test_keychain::fail_writes(false);
+        let cached = crate::auth::credentials::try_load_credentials(
+            "failed-keychain-write",
+            "identity",
+            3600,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cached.access_key_id, credentials.access_key_id);
+        let output = serde_json::to_value(&cached).unwrap();
+        assert_eq!(output["Version"], 1);
+        assert_eq!(output["AccessKeyId"], credentials.access_key_id);
+    }
+
+    #[test]
+    fn keychain_write_failure_warning_names_the_keychain_error() {
+        crate::storage::keyring::test_keychain::install();
+        let credentials = credentials("warned-about-storage-failure");
+        crate::storage::keyring::test_keychain::fail_writes(true);
+        let error = KeyringStorage::new("warned-keychain-write")
+            .unwrap()
+            .store_credentials(&credentials, "identity")
+            .unwrap_err();
+        crate::storage::keyring::test_keychain::fail_writes(false);
+
+        let warning = keyring_save_warning(&error);
+        assert!(
+            warning.contains("could not save the credentials"),
+            "{warning}"
+        );
+        // The test keychain refuses writes with this platform error.
+        assert!(warning.contains("write refused"), "{warning}");
+        assert!(!warning.contains(&credentials.secret_access_key));
+        assert!(!warning.contains(credentials.session_token.as_deref().unwrap()));
+    }
 
     #[tokio::test]
     async fn quiet_login_suppresses_human_output_but_keeps_json() {
@@ -1127,6 +1238,7 @@ mod tests {
             azure_app: None,
             role_arn: None,
             session_duration: None,
+            session_policy: None,
             headless: false,
             no_sandbox: false,
             force_refresh: false,
@@ -1145,18 +1257,21 @@ mod tests {
             access_key_id: access_key_id.to_string(),
             secret_access_key: "test-secret".to_string(),
             session_token: Some("test-token".to_string()),
-            expiration: Some((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339()),
+            expiration: Some(
+                (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string(),
+            ),
         }
     }
 
     #[test]
     fn identity_overrides_neither_reuse_nor_replace_profile_credentials() {
-        for override_index in 0..3 {
+        for override_index in 0..4 {
             let mut arguments = login_arguments();
             match override_index {
                 0 => arguments.role_arn = Some("arn:aws:iam::123456789012:role/Other".into()),
                 1 => arguments.azure_tenant = Some("11111111-2222-3333-4444-555555555555".into()),
-                _ => arguments.azure_app = Some("https://example.com/other-app".into()),
+                2 => arguments.azure_app = Some("https://example.com/other-app".into()),
+                _ => arguments.session_policy = Some("policy.json".into()),
             }
             let profile = format!("override_{}", uuid::Uuid::new_v4());
             let cache = CacheHandle::new(&profile).unwrap();
@@ -1183,6 +1298,123 @@ mod tests {
             );
             cache.clear().unwrap();
         }
+    }
+
+    #[test]
+    fn session_policy_neither_reuses_nor_replaces_keyring_credentials() {
+        use clap::Parser;
+        let arguments = Args::try_parse_from([
+            "awzars",
+            "login",
+            "--session-policy",
+            "policy.json",
+            "--credential-process",
+        ])
+        .unwrap();
+        let arguments = LoginArgs::from_command(&arguments.command).unwrap();
+        let scope = CredentialScope::for_login(&arguments);
+        let profile = format!("restricted_{}", uuid::Uuid::new_v4());
+        let keyring = KeyringStorage::new(&profile).unwrap();
+        keyring
+            .store_credentials(&credentials("normal-role"), "identity")
+            .unwrap();
+
+        assert!(scope
+            .load(&profile, "identity", 3600, false)
+            .unwrap()
+            .is_none());
+        scope
+            .persist(&credentials("restricted-role"), &profile, "identity")
+            .unwrap();
+        assert_eq!(
+            keyring
+                .get_credentials("identity")
+                .unwrap()
+                .unwrap()
+                .access_key_id,
+            "normal-role"
+        );
+        assert!(CacheHandle::new(&profile)
+            .unwrap()
+            .get_valid_credentials(3600, "identity")
+            .unwrap()
+            .is_none());
+        let persistence =
+            persistence_after_pick(scope, should_save_picked(scope, false, true), true);
+        assert!(!persistence.save_role);
+        assert!(!persistence.rechecks_stored_credentials());
+    }
+
+    #[tokio::test]
+    async fn session_policy_login_cannot_return_cached_normal_credentials() {
+        use clap::Parser;
+        const DIRECTORY_ENV: &str = "AWZARS_SESSION_POLICY_LOGIN_DIRECTORY";
+        if let Ok(directory) = std::env::var(DIRECTORY_ENV) {
+            config::set_config_dir_override(&directory).unwrap();
+            let profile = crate::config::Profile {
+                azure: crate::config::AzureConfig::new(
+                    "11111111-2222-3333-4444-aaaaaaaaaaaa",
+                    "https://signin.aws.amazon.com/saml",
+                ),
+                role_arn: Some("arn:aws:iam::123456789012:role/Test".into()),
+                lock_ai_markers: Some(vec![]),
+                remember_me: Some(false),
+                ..Default::default()
+            };
+            let identity = crate::auth::credentials::credential_identity(
+                &profile.azure.tenant_id,
+                &profile.azure.app_id_uri,
+                profile.role_arn.as_deref(),
+            );
+            let mut configuration = Config::default();
+            configuration.set_profile("default", profile);
+            configuration.save().unwrap();
+            let cache = CacheHandle::new("default").unwrap();
+            cache
+                .store(&credentials("NORMAL-CREDENTIAL-MARKER"), &identity)
+                .unwrap();
+            let path = std::path::Path::new(&directory).join("policy.json");
+            std::fs::write(
+                &path,
+                include_str!("../../../examples/session-policies/ec2-describe-instances.json"),
+            )
+            .unwrap();
+            let arguments = Args::try_parse_from([
+                "awzars",
+                "login",
+                "--credential-process",
+                "--session-policy",
+                path.to_str().unwrap(),
+            ])
+            .unwrap();
+            let result = execute(&arguments).await;
+            // The deliberately unsupported remote URL fails before Chrome or AWS is contacted.
+            assert!(matches!(result, Err(AwzarsError::Browser(_))), "{result:?}");
+            assert_eq!(
+                cache
+                    .get_valid_credentials(3600, &identity)
+                    .unwrap()
+                    .unwrap()
+                    .access_key_id,
+                "NORMAL-CREDENTIAL-MARKER"
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::commands::login::tests::session_policy_login_cannot_return_cached_normal_credentials", "--nocapture"])
+            .env(DIRECTORY_ENV, directory.path())
+            .env("CHROME_REMOTE_URL", "ws://127.0.0.1:1")
+            .env_remove("AWZARS_AZURE_TENANT_ID")
+            .env_remove("AWZARS_AZURE_APP_ID_URI")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("NORMAL-CREDENTIAL-MARKER"));
     }
 
     #[test]
@@ -1284,8 +1516,9 @@ mod tests {
                 format!("<saml:AttributeValue>{role},{principal}</saml:AttributeValue>")
             })
             .collect();
-        let not_before = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let not_on_or_after = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let not_before = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let not_on_or_after =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
   <saml:Assertion>
@@ -1488,6 +1721,84 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn preference_and_role_saves_keep_other_edits_and_wait_for_the_update_lock() {
+        const DIRECTORY: &str = "AWZARS_LOGIN_FRESH_SAVE_TEST";
+        let Ok(directory) = std::env::var(DIRECTORY) else {
+            // The config directory override is process-wide, so the test
+            // body runs in a child process with its own directory.
+            let directory = tempfile::tempdir().unwrap();
+            // Re-runs this test binary itself, not an external program.
+            let test_binary = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
+            let output = std::process::Command::new(test_binary)
+                .args([
+                    "--exact",
+                    "cli::commands::login::tests::preference_and_role_saves_keep_other_edits_and_wait_for_the_update_lock",
+                ])
+                .env(DIRECTORY, directory.path())
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        config::set_config_dir_override(&directory).unwrap();
+        let stored = crate::config::Profile::new(crate::config::AzureConfig::new(
+            "11111111-2222-3333-4444-aaaaaaaaaaaa",
+            "https://signin.aws.amazon.com/saml",
+        ));
+        let mut config = Config::default();
+        config.set_profile("work", stored.clone());
+        config.set_profile("other", stored);
+        config.save().unwrap();
+
+        // While login prompts or signs in, MCP access is switched on, a lock
+        // is set and another profile changes.
+        let mut outside = Config::load().unwrap();
+        let work = outside.get_profile_mut("work").unwrap();
+        work.mcp_readonly_accessible = true;
+        work.lock_verifier = Some("outside".into());
+        outside.get_profile_mut("other").unwrap().region = Some("ap-south-1".into());
+        outside.save().unwrap();
+
+        save_remember_me_preference("work", true).unwrap();
+        persist_picked_role("work", "arn:aws:iam::111111111111:role/Picked").unwrap();
+        let on_disk = Config::load().unwrap();
+        let work = on_disk.get_profile("work").unwrap();
+        assert_eq!(work.remember_me, Some(true));
+        assert_eq!(
+            work.role_arn.as_deref(),
+            Some("arn:aws:iam::111111111111:role/Picked")
+        );
+        assert!(work.mcp_readonly_accessible);
+        assert_eq!(work.lock_verifier.as_deref(), Some("outside"));
+        assert_eq!(
+            on_disk.get_profile("other").unwrap().region.as_deref(),
+            Some("ap-south-1")
+        );
+
+        // A profile deleted while the prompt was open is not recreated.
+        save_remember_me_preference("deleted", false).unwrap();
+        assert!(Config::load().unwrap().get_profile("deleted").is_err());
+
+        // A concurrent holder of the update lock blocks both saves.
+        let before = std::fs::read(config::config_file().unwrap()).unwrap();
+        let guard = super::super::mcp_client::management_update_guard().unwrap();
+        assert!(save_remember_me_preference("work", false).is_err());
+        assert!(persist_picked_role("work", "arn:aws:iam::111111111111:role/Other").is_err());
+        drop(guard);
+        assert_eq!(
+            std::fs::read(config::config_file().unwrap()).unwrap(),
+            before
+        );
     }
 
     #[test]

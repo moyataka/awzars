@@ -4,29 +4,86 @@ Notes on why `awzars login` fails to persist credentials over SSH, and how to
 fix it. Specific to Linux boxes using the GNOME Keyring (Secret Service) as the
 `keyring` backend.
 
+When AWS CLI invokes `credential-process` and the keyring cannot be read, the
+error explicitly says that OS keyring access failed and credential expiration
+could not be checked. A reboot may have locked the keyring even when the AWS
+credentials are still valid. Unlock the OS keyring in the current login
+session, then retry the original AWS CLI command. This is the operating
+system's keyring, separate from the profile lock managed by `awzars unlock`.
+
 ## Symptom
 
 ```
 Waiting for authentication...
 WARN awzars::cli::commands::login: Failed to save cookies for local re-auth:
   Keyring error: ... Secret Service: unlock prompt was dismissed
-Error: Keyring error: Failed to store credentials:
-  ... Secret Service: unlock prompt was dismissed
+WARN awzars::cli::commands::login: Sign-in succeeded, but the OS keyring could
+  not save the credentials. Returning them for this request; the next process
+  may need to sign in again. Cause: Keyring error: Failed to store AWS
+  credentials in the OS keyring. ... Secret Service: unlock prompt was dismissed
 ```
 
 ## What actually happened
 
-The Azure SAML auth **succeeded** — browser flow ran, STS returned credentials.
-It died on the *last* step: persisting to the OS keyring.
+The Azure SAML auth **succeeded**: the browser flow ran and STS returned
+credentials. Only the last step, saving them to the OS keyring, failed.
 
 - `persist_credentials` (`src/cli/commands/login.rs`) writes the in-memory
-  cache (fine) then the keyring.
-- The keyring write returns `Err`, which propagates with `?` out of `login`'s
-  `execute` **before** the credentials are printed (`output_credentials` runs
-  after persisting). `credential-process` behaves the same way: its
-  `refresh_credentials` persists before anything is written to stdout.
-- The in-memory cache dies with the process, so **the freshly-minted (MFA'd)
-  credentials are discarded** — nothing survives.
+  cache, then the keyring. Since #93 a keyring write failure is a warning, not
+  an error: `login` still prints the credentials, and `credential-process`
+  still returns them to the AWS CLI for that one call.
+- The in-memory cache dies with the process, so nothing is kept for the next
+  command. The session cookies were not saved either (first warning above), so
+  a later headless refresh has no saved session to use.
+- The next AWS command's `credential_process` call cannot read the locked
+  keyring. That read error is reported, not treated as "no credentials", so it
+  fails with `Cannot load stored AWS credentials: OS keyring access failed`
+  instead of signing in again.
+
+```text
+awzars login -- browser sign-in --> AWS STS -- credentials --> OS keyring
+                                        |                      |
+                          printed for this call       locked: save fails
+                                                               |
+aws command -- credential_process --> keyring read fails --> error (exit 5)
+```
+
+### A second error about `CHROME_REMOTE_URL`
+
+If the next AWS command fails with `CHROME_REMOTE_URL uses ws://
+(unencrypted)`, its `credential_process` invocation has independently rejected
+the connection. Passing `--allow-insecure-remote-chrome` to `awzars login`
+only permits that invocation; it does not save the flag for future commands.
+
+For a trusted remote Chrome reached over loopback or an SSH tunnel, add the
+flag to the existing command in the AWS profile used by your AWS command,
+preserving its executable path and awzars profile:
+
+```ini
+credential_process = /path/to/awzars credential-process --profile default --allow-insecure-remote-chrome
+```
+
+Alternatively, set `allow_insecure_remote_chrome = true` under
+`[profiles.default]` in the awzars `config.toml`; this persisted setting
+accepts `ws://` only to a loopback host (`localhost`, `127.0.0.0/8` or `::1`),
+while the flag accepts any host. Unlock the OS keyring using
+option 1 below and repeat the login so its credentials can be saved.
+
+### Remote Chrome's window and session
+
+`awzars login --headless` only controls a browser launched locally. When
+`CHROME_REMOTE_URL` is set, awzars connects to the running browser; Chrome's
+own launch command determines whether it has a visible window.
+
+See [Remote Chrome](remote-chrome.md#set-up-a-tunnelled-remote-chrome)
+for the full macOS launch command and SSH tunnel setup.
+
+A custom `--user-data-dir` gives remote Chrome a separate session. A path
+such as `/tmp/chrome_dev_session` works, but losing that directory loses
+the remote browser's saved session. A newly started Chrome also has a new
+DevTools browser URL; read `/json/version` again and update
+`CHROME_REMOTE_URL` after restarting it. These settings do not unlock the
+OS keyring on the host running awzars.
 
 ## Root cause
 
@@ -110,9 +167,8 @@ dependency for the credential path entirely; existing keyring users unaffected.
 `--remember-me` headless re-auth would need the same fallback there.) Same
 security posture as option 2.
 
-Worth pairing with: make keyring-store failure in the `login` path **non-fatal**
-— print the credentials and `warn!` with an actionable message instead of
-discarding them with a raw `?`.
+A keyring save failure is already non-fatal (#93): the credentials are printed
+with a warning instead of being discarded.
 
 ## Keyring password vs. desktop UI — the rules
 

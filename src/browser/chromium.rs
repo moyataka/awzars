@@ -158,6 +158,52 @@ fn decode_cookie_store(
     Ok(Some(store))
 }
 
+/// Serialize a cookie store as JSON into a buffer allocated once at its
+/// final size.
+///
+/// A `Vec` that grows frees each smaller allocation without wiping it, so
+/// earlier copies of the cookie values would stay in freed heap memory;
+/// `Zeroizing` wipes only the last one. The size is measured first, then the
+/// JSON is written into a buffer that refuses to grow.
+fn cookie_store_json(store: &CookieStore) -> Result<Zeroizing<Vec<u8>>> {
+    let mut length = ByteCounter(0);
+    serde_json::to_writer(&mut length, store)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(length.0));
+    serde_json::to_writer(FixedCapacityWriter(&mut json), store)?;
+    Ok(json)
+}
+
+/// Counts the bytes written to it and keeps none.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Appends to a `Vec` only within its capacity, so it is never reallocated.
+struct FixedCapacityWriter<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for FixedCapacityWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.0.capacity() - self.0.len() {
+            return Err(std::io::Error::other(
+                "serialized cookie store outgrew its buffer",
+            ));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Decide whether a cookie-injection failure stops the sign-in.
 ///
 /// Headless sign-in cannot succeed without the cookies, so it fails now
@@ -210,6 +256,41 @@ fn refuse_if_legacy_cookies_present_at(legacy: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `shutdown` closes the whole browser. Only a Chrome that awzars
+/// launched is closed; a remote Chrome belongs to the operator, so awzars
+/// closes just its own page there and disconnects.
+fn should_close_browser(is_remote: bool) -> bool {
+    !is_remote
+}
+
+/// Who permitted an unencrypted `ws://` remote Chrome connection, and so for
+/// which hosts it is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InsecureRemoteChrome {
+    /// `wss://` only.
+    #[default]
+    Refused,
+    /// The persisted profile setting: `ws://` only to a loopback host, such
+    /// as the local end of an SSH tunnel. A long-lived setting must not keep
+    /// allowing plaintext credentials across a network.
+    LoopbackOnly,
+    /// The explicit per-invocation `--allow-insecure-remote-chrome` flag.
+    AnyHost,
+}
+
+impl InsecureRemoteChrome {
+    /// The CLI flag wins over the profile setting.
+    pub fn resolve(cli_flag: bool, profile_setting: bool) -> Self {
+        if cli_flag {
+            Self::AnyHost
+        } else if profile_setting {
+            Self::LoopbackOnly
+        } else {
+            Self::Refused
+        }
+    }
+}
+
 /// Azure AD login browser automation
 pub struct AzureLoginBrowser {
     browser: Option<Browser>,
@@ -217,11 +298,14 @@ pub struct AzureLoginBrowser {
     headless: bool,
     remember_me: bool,
     is_remote: bool,
+    /// CDP event loop; aborted after closing the owned browser or page.
+    handler_task: Option<tokio::task::JoinHandle<()>>,
+    interruption_guard: Option<crate::util::interrupt::InterruptionGuard>,
     quiet: bool,
     profile: String,
     /// Ephemeral directory for non-remember-me sessions. Held so that it is
     /// cleaned up (deleted) when this struct is dropped after the browser exits.
-    _ephemeral_dir: Option<tempfile::TempDir>,
+    ephemeral_directory: Option<tempfile::TempDir>,
 }
 
 impl AzureLoginBrowser {
@@ -237,8 +321,9 @@ impl AzureLoginBrowser {
         no_sandbox: bool,
         remember_me: bool,
         profile: &str,
-        allow_insecure_remote_chrome: bool,
+        allow_insecure_remote_chrome: InsecureRemoteChrome,
     ) -> Result<Self> {
+        crate::util::interrupt::check()?;
         // Check for remote Chrome URL.
         //
         // SECURITY: When CHROME_REMOTE_URL is explicitly set, the user has chosen
@@ -266,10 +351,11 @@ impl AzureLoginBrowser {
     async fn connect_remote(
         ws_url: &str,
         headless: bool,
-        allow_insecure: bool,
+        allow_insecure: InsecureRemoteChrome,
         remember_me: bool,
         profile: &str,
     ) -> Result<Self> {
+        let interruption_guard = crate::util::interrupt::protect_cleanup()?;
         let parsed = validate_ws_url(ws_url, allow_insecure)?;
 
         tracing::warn!(
@@ -295,7 +381,7 @@ impl AzureLoginBrowser {
             .map_err(|e| AwzarsError::Browser(format!("Failed to connect to remote Chrome: {}. Verify CHROME_REMOTE_URL points to a running Chrome DevTools endpoint.", e)))?;
 
         // Spawn handler task
-        tokio::spawn(async move {
+        let handler_task = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
                 if event.is_err() {
                     tracing::trace!("Browser handler event: {:?}", event);
@@ -309,9 +395,11 @@ impl AzureLoginBrowser {
             headless,
             remember_me,
             is_remote: true,
+            handler_task: Some(handler_task),
+            interruption_guard: Some(interruption_guard),
             quiet: false,
             profile: profile.to_string(),
-            _ephemeral_dir: None,
+            ephemeral_directory: None,
         })
     }
 
@@ -322,6 +410,7 @@ impl AzureLoginBrowser {
         remember_me: bool,
         profile: &str,
     ) -> Result<Self> {
+        let interruption_guard = crate::util::interrupt::protect_cleanup()?;
         let mut config_builder = BrowserConfig::builder().request_timeout(Duration::from_secs(120));
 
         if let Some(exe) = find_chrome_executable() {
@@ -413,7 +502,7 @@ impl AzureLoginBrowser {
             })?;
 
         // Spawn handler task
-        tokio::spawn(async move {
+        let handler_task = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
                 if event.is_err() {
                     tracing::trace!("Browser handler event: {:?}", event);
@@ -427,9 +516,11 @@ impl AzureLoginBrowser {
             headless,
             remember_me,
             is_remote: false,
+            handler_task: Some(handler_task),
+            interruption_guard: Some(interruption_guard),
             quiet: false,
             profile: profile.to_string(),
-            _ephemeral_dir: ephemeral_dir,
+            ephemeral_directory: ephemeral_dir,
         })
     }
 
@@ -471,36 +562,48 @@ impl AzureLoginBrowser {
         super::saml_capture::capture(&page, &login_url, timeout).await
     }
 
-    /// Gracefully close the browser process (or CDP session for remote Chrome).
+    /// Gracefully close the browser process, or for a remote Chrome close
+    /// only the page awzars opened and disconnect, leaving the browser open.
     ///
     /// Must be called before `AzureLoginBrowser` is dropped to suppress
-    /// chromiumoxide's "Browser was not closed manually" WARN: for a local
-    /// Chrome it waits up to 3 s for the process to exit. Takes the
+    /// chromiumoxide's "Browser was not closed manually" WARN. Takes the
     /// `Browser` out of the `Option` so it cannot be used after shutdown.
     pub async fn shutdown(&mut self) {
+        let page = self.page.take();
         let Some(mut browser) = self.browser.take() else {
             return;
         };
-        if self.is_remote {
-            if let Err(e) = browser.close().await {
-                tracing::debug!("Browser close returned error (expected for remote): {}", e);
+        if should_close_browser(self.is_remote) {
+            if self.ephemeral_directory.is_some() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), browser.clear_cookies()).await;
             }
-            return;
+            let closed = tokio::time::timeout(Duration::from_secs(3), async {
+                browser.close().await.map_err(|_| ())?;
+                browser.wait().await.map_err(|_| ())?;
+                Ok::<_, ()>(())
+            })
+            .await;
+            if !matches!(closed, Ok(Ok(()))) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
+            }
+        } else if let Some(page) = page {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(2), page.close()).await,
+                Ok(Ok(_))
+            ) {
+                tracing::debug!("Could not close the remote sign-in page");
+            }
         }
-        // `close()` only sends the CDP `Browser.close` command. Wait for the
-        // local Chrome process to exit as well, so the `Browser` drop finds it
-        // gone instead of warning and killing it (#175). Kill it if it has not
-        // exited in time.
-        let closed = tokio::time::timeout(Duration::from_secs(3), async {
-            browser.close().await.map_err(|_| ())?;
-            browser.wait().await.map_err(|_| ())?;
-            Ok::<_, ()>(())
-        })
-        .await;
-        if !matches!(closed, Ok(Ok(()))) {
-            tracing::debug!("Chrome did not exit within 3 s of Browser.close; killing it");
-            let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
+        if let Some(handler) = self.handler_task.take() {
+            handler.abort();
         }
+        drop(browser);
+        if let Some(directory) = self.ephemeral_directory.take() {
+            if let Err(error) = directory.close() {
+                tracing::warn!("Could not remove the temporary Chrome profile: {error}");
+            }
+        }
+        self.interruption_guard.take();
     }
 
     /// Whether this browser is connected to a remote Chrome instance.
@@ -566,10 +669,10 @@ impl AzureLoginBrowser {
         }
         let store = CookieStore {
             version: 1,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at: jiff::Timestamp::now().to_string(),
             cookies: filtered,
         };
-        let json = serde_json::to_vec(&store)?;
+        let json = cookie_store_json(&store)?;
 
         // Encrypt the cookie payload
         let encrypted = super::cookie_crypto::encrypt(&self.profile, &json)?;
@@ -679,21 +782,36 @@ impl AzureLoginBrowser {
 
 /// Validate a Chrome DevTools WebSocket URL.
 ///
-/// Requires `wss://` by default (or `ws://` only if `allow_insecure` is true),
+/// Requires `wss://` by default (`ws://` only as `allow_insecure` permits),
 /// a non-empty host, and no embedded userinfo (username/password).
 /// Returns the parsed URL on success.
-fn validate_ws_url(raw: &str, allow_insecure: bool) -> Result<url::Url> {
+fn validate_ws_url(raw: &str, allow_insecure: InsecureRemoteChrome) -> Result<url::Url> {
     let parsed = url::Url::parse(raw)
         .map_err(|e| AwzarsError::Browser(format!("Invalid CHROME_REMOTE_URL: {}", e)))?;
 
     match parsed.scheme() {
         "wss" => {}
-        "ws" if allow_insecure => {}
+        "ws" if allow_insecure == InsecureRemoteChrome::AnyHost => {}
+        "ws" if allow_insecure == InsecureRemoteChrome::LoopbackOnly => {
+            if !is_loopback_url(&parsed) {
+                return Err(AwzarsError::Browser(
+                    "CHROME_REMOTE_URL uses ws:// (unencrypted) to a non-loopback host. \
+                     The profile's allow_insecure_remote_chrome setting permits ws:// only \
+                     to localhost, 127.0.0.0/8 or ::1, such as an SSH tunnel. Use wss://, \
+                     tunnel to a loopback port, or pass --allow-insecure-remote-chrome for \
+                     this invocation."
+                        .to_string(),
+                ));
+            }
+        }
         "ws" => {
             return Err(AwzarsError::Browser(
                 "CHROME_REMOTE_URL uses ws:// (unencrypted). \
                  This exposes credentials to network attackers. \
-                 Use wss:// or pass --allow-insecure-remote-chrome."
+                 Use wss:// or pass --allow-insecure-remote-chrome. \
+                 The flag applies only to that invocation. For AWS CLI refreshes, \
+                 add it to the credential_process command in your AWS config, or \
+                 set allow_insecure_remote_chrome = true in the awzars profile."
                     .to_string(),
             ));
         }
@@ -844,80 +962,92 @@ fn find_chrome_executable() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
-    /// Live regression test for #175: `shutdown` must let a local Chrome exit
-    /// before the `Browser` is dropped, so chromiumoxide does not log
-    /// "Browser was not closed manually". Needs a local Chrome, so it is
-    /// ignored by default: `cargo test shutdown_waits -- --ignored`.
-    #[tokio::test]
-    #[ignore = "launches a local Chrome"]
-    async fn shutdown_waits_for_local_chrome_to_exit() {
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        if std::env::var_os("CHROME_REMOTE_URL").is_some() {
-            return;
-        }
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let mut browser = AzureLoginBrowser::new(true, false, false, "shutdown-live-test", false)
-            .await
-            .expect("launch a local Chrome");
-        browser.shutdown().await;
-        drop(browser);
-
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            !logs.contains("Browser was not closed manually"),
-            "chromiumoxide still warned:\n{logs}"
-        );
-    }
-
     #[test]
     fn test_validate_ws_url_accepts_wss() {
-        assert!(validate_ws_url("wss://host:9222/devtools/browser/abc", false).is_ok());
+        assert!(validate_ws_url(
+            "wss://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::Refused
+        )
+        .is_ok());
     }
 
     #[test]
     fn test_validate_ws_url_rejects_ws_by_default() {
-        assert!(validate_ws_url("ws://host:9222/devtools/browser/abc", false).is_err());
+        assert!(validate_ws_url(
+            "ws://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::Refused
+        )
+        .is_err());
     }
 
     #[test]
     fn test_validate_ws_url_accepts_ws_with_insecure_flag() {
-        assert!(validate_ws_url("ws://host:9222/devtools/browser/abc", true).is_ok());
+        assert!(validate_ws_url(
+            "ws://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::AnyHost
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_profile_setting_allows_ws_only_to_loopback_hosts() {
+        for url in [
+            "ws://localhost:9222/devtools/browser/abc",
+            "ws://127.0.0.1:9222/devtools/browser/abc",
+            "ws://127.5.6.7:9222/devtools/browser/abc",
+            "ws://[::1]:9222/devtools/browser/abc",
+            "wss://chrome.example.com:9222/devtools/browser/abc",
+        ] {
+            assert!(
+                validate_ws_url(url, InsecureRemoteChrome::LoopbackOnly).is_ok(),
+                "{url}"
+            );
+        }
+        for url in [
+            "ws://chrome.example.com:9222/devtools/browser/abc",
+            "ws://10.0.0.42:9222/devtools/browser/abc",
+            "ws://localhost.example.com:9222/devtools/browser/abc",
+            "ws://[2001:db8::1]:9222/devtools/browser/abc",
+            "ws://[::ffff:10.0.0.1]:9222/devtools/browser/abc",
+        ] {
+            let error = validate_ws_url(url, InsecureRemoteChrome::LoopbackOnly).unwrap_err();
+            assert!(error.to_string().contains("non-loopback"), "{url}: {error}");
+            // The explicit flag still accepts them.
+            assert!(validate_ws_url(url, InsecureRemoteChrome::AnyHost).is_ok());
+        }
+        assert_eq!(
+            InsecureRemoteChrome::resolve(true, false),
+            InsecureRemoteChrome::AnyHost
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(true, true),
+            InsecureRemoteChrome::AnyHost
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(false, true),
+            InsecureRemoteChrome::LoopbackOnly
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(false, false),
+            InsecureRemoteChrome::Refused
+        );
     }
 
     #[test]
     fn test_validate_ws_url_rejects_http() {
-        assert!(validate_ws_url("http://host:9222/", false).is_err());
+        assert!(validate_ws_url("http://host:9222/", InsecureRemoteChrome::Refused).is_err());
     }
 
     #[test]
     fn test_validate_ws_url_rejects_userinfo() {
-        assert!(validate_ws_url("ws://user:pass@host:9222/", true).is_err());
+        assert!(
+            validate_ws_url("ws://user:pass@host:9222/", InsecureRemoteChrome::AnyHost).is_err()
+        );
     }
 
     #[test]
     fn test_validate_ws_url_rejects_garbage() {
-        assert!(validate_ws_url("not a url", false).is_err());
+        assert!(validate_ws_url("not a url", InsecureRemoteChrome::Refused).is_err());
     }
 
     #[test]
@@ -1171,6 +1301,51 @@ mod tests {
         );
     }
 
+    fn sample_cookie_store(count: usize) -> CookieStore {
+        CookieStore {
+            version: 1,
+            saved_at: "2026-01-01T00:00:00Z".into(),
+            cookies: (0..count)
+                .map(|index| SavedCookie {
+                    name: format!("cookie-{index}"),
+                    // Quotes, backslashes, control and non-ASCII characters
+                    // make the encoder write in many small pieces.
+                    value: "v\"\\\u{1}\u{e9}".repeat(40),
+                    domain: ".login.microsoftonline.com".into(),
+                    path: "/".into(),
+                    expires: -1.0,
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("None".into()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cookie_json_is_written_into_a_buffer_sized_up_front() {
+        for count in [0, 1, 50] {
+            let store = sample_cookie_store(count);
+            let json = cookie_store_json(&store).unwrap();
+            assert_eq!(json.as_slice(), serde_json::to_vec(&store).unwrap());
+            // Vec::with_capacity allocates exactly the requested capacity, so
+            // a buffer that grew would show spare capacity here.
+            assert_eq!(json.capacity(), json.len(), "{count} cookies");
+        }
+    }
+
+    #[test]
+    fn fixed_capacity_writer_refuses_to_reallocate() {
+        use std::io::Write;
+        let mut buffer = Vec::with_capacity(4);
+        let address = buffer.as_ptr();
+        let mut writer = FixedCapacityWriter(&mut buffer);
+        writer.write_all(b"abcd").unwrap();
+        assert!(writer.write_all(b"e").is_err());
+        assert_eq!(buffer, b"abcd");
+        assert_eq!((buffer.capacity(), buffer.as_ptr()), (4, address));
+    }
+
     #[test]
     fn test_cookie_store_roundtrip() {
         let store = CookieStore {
@@ -1193,5 +1368,176 @@ mod tests {
         assert_eq!(parsed.cookies.len(), 1);
         assert_eq!(parsed.cookies[0].name, "ESTSAUTH");
         assert_eq!(parsed.cookies[0].same_site, Some("Lax".into()));
+    }
+
+    #[test]
+    fn test_shutdown_closes_only_a_browser_awzars_launched() {
+        assert!(should_close_browser(false));
+        assert!(!should_close_browser(true));
+    }
+
+    /// Start a throwaway headless Chrome with a temporary profile and remote
+    /// debugging on a free port. Returns the child, the profile dir and the
+    /// `ws://` browser endpoint read from `DevToolsActivePort`.
+    fn launch_throwaway_chrome() -> (std::process::Child, tempfile::TempDir, u16, String) {
+        let exe = find_chrome_executable().expect("no Chrome/Chromium found");
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .arg("--headless=new")
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("about:blank")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&port_file) {
+                let mut lines = text.lines();
+                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                    let port: u16 = port.parse().unwrap();
+                    let ws = format!("ws://127.0.0.1:{}{}", port, path);
+                    return (child, dir, port, ws);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("Chrome did not write DevToolsActivePort");
+    }
+
+    #[tokio::test]
+    #[ignore = "launches a local headless Chrome; run with `cargo test -- --ignored`"]
+    async fn test_remote_shutdown_keeps_remote_chrome_running() {
+        let (mut chrome, _profile, port, ws_url) = launch_throwaway_chrome();
+
+        let mut awz = AzureLoginBrowser::connect_remote(
+            &ws_url,
+            true,
+            InsecureRemoteChrome::AnyHost,
+            false,
+            "test",
+        )
+        .await
+        .unwrap();
+        let page = awz
+            .browser
+            .as_ref()
+            .unwrap()
+            .new_page("about:blank")
+            .await
+            .unwrap();
+        let own_target = page.target_id().inner().clone();
+        awz.page = Some(page);
+
+        awz.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let still_running = chrome.try_wait().unwrap().is_none();
+        let targets: Vec<serde_json::Value> = if still_running {
+            reqwest::get(format!("http://127.0.0.1:{}/json/list", port))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        } else {
+            Vec::new()
+        };
+        let _ = chrome.kill();
+        let _ = chrome.wait();
+
+        assert!(still_running, "shutdown closed the remote Chrome");
+        assert!(
+            !targets.iter().any(|t| t["id"] == own_target.as_str()),
+            "the page awzars opened is still open"
+        );
+        assert!(
+            targets.iter().any(|t| t["type"] == "page"),
+            "the operator's own tab was closed"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "launches isolated local Chrome and sends SIGINT/SIGTERM to child tests"]
+    async fn interruption_stops_chrome_and_removes_its_temporary_profile() {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        const CHILD: &str = "AWZARS_BROWSER_INTERRUPT_TEST";
+        if let Ok(directory) = std::env::var(CHILD) {
+            let _interruption = crate::util::interrupt::protect_cleanup().unwrap();
+            let mut browser = AzureLoginBrowser::launch_local(true, false, false, "interrupt-test")
+                .await
+                .unwrap();
+            let temporary_profile = browser
+                .ephemeral_directory
+                .as_ref()
+                .unwrap()
+                .path()
+                .to_owned();
+            let chrome = browser.browser.as_mut().unwrap();
+            let process = chrome.get_mut_child().unwrap().inner.id().unwrap();
+            chrome.new_page("about:blank").await.unwrap();
+            let cookie = chromiumoxide::cdp::browser_protocol::network::CookieParam::builder()
+                .name("test-session")
+                .value("synthetic-cookie")
+                .url("https://login.microsoftonline.com/")
+                .build()
+                .unwrap();
+            chrome.set_cookies(vec![cookie]).await.unwrap();
+            assert!(!chrome.get_cookies().await.unwrap().is_empty());
+            std::fs::write(
+                std::path::Path::new(&directory).join("ready"),
+                serde_json::to_vec(&(process, &temporary_profile)).unwrap(),
+            )
+            .unwrap();
+            let result =
+                crate::util::interrupt::until_interrupted(std::future::pending::<Result<()>>())
+                    .await;
+            browser.shutdown().await;
+            assert!(matches!(result, Err(AwzarsError::Interrupted(_))));
+            assert!(!temporary_profile.exists());
+            assert!(matches!(
+                kill(Pid::from_raw(process as i32), None),
+                Err(nix::errno::Errno::ESRCH)
+            ));
+            return;
+        }
+        for signal in [Signal::SIGINT, Signal::SIGTERM] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "browser::chromium::tests::interruption_stops_chrome_and_removes_its_temporary_profile", "--ignored", "--nocapture"])
+                .env(CHILD, directory.path()).spawn().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let ready = directory.path().join("ready");
+            while !ready.exists() {
+                if std::time::Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("isolated Chrome did not become ready");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            kill(Pid::from_raw(child.id() as i32), signal).unwrap();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("interrupted browser did not stop");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert!(status.success(), "child failed after {signal}: {status}");
+            let (_, profile): (u32, std::path::PathBuf) =
+                serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+            assert!(!profile.exists());
+        }
     }
 }

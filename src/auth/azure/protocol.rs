@@ -32,7 +32,7 @@ pub fn build_saml_request(app_id_uri: &str) -> Result<String> {
     use std::io::Write;
 
     let id = format!("id{}", uuid::Uuid::new_v4().simple());
-    let issue_instant = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let issue_instant = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ");
     let escaped_uri = xml_escape(app_id_uri);
 
     let authn_request = format!(

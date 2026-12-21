@@ -28,7 +28,29 @@ pub async fn execute(args: &Args) -> Result<()> {
     // Load configuration to verify profile exists
     let config = Config::load()?;
     let profile = config.get_profile(&args.profile)?;
+    let (credentials, _refresh_guard) = load_credentials(
+        args,
+        profile,
+        refresh,
+        cli_headless,
+        cli_no_sandbox,
+        cli_allow_insecure,
+    )
+    .await?;
+    write_credentials_json(&credentials)
+}
 
+pub(super) async fn load_credentials(
+    args: &Args,
+    profile: &Profile,
+    refresh: bool,
+    cli_headless: bool,
+    cli_no_sandbox: bool,
+    cli_allow_insecure: bool,
+) -> Result<(
+    CredentialProcessOutput,
+    Option<crate::auth::credentials::CredentialRefreshGuard>,
+)> {
     // Gate: password lock and/or AI consent. AWS CLI typically inherits the
     // parent shell's stdin when invoking us as a credential_process subprocess,
     // so when stdin is a TTY we let `enforce` inline-prompt for the password
@@ -40,9 +62,73 @@ pub async fn execute(args: &Args) -> Result<()> {
     // without consent receive the explicit `unlock --allow-ai` guidance.
     crate::auth::lock::enforce(&args.profile, profile, true, false)?;
 
+    load_source_credentials(
+        &args.profile,
+        profile,
+        RefreshOptions {
+            refresh,
+            quiet: args.quiet,
+            headless: cli_headless,
+            no_sandbox: cli_no_sandbox,
+            allow_insecure: cli_allow_insecure,
+        },
+    )
+    .await
+}
+
+/// The authenticated path can return only policy-restricted final credentials.
+/// `client` is the name `authenticated` was verified against; it is recorded
+/// in the session name.
+pub(super) async fn issue_mcp_credentials(
+    authenticated: &crate::config::AuthenticatedMcpRequest<'_>,
+    client: &crate::auth::mcp::McpClientName,
+) -> Result<crate::auth::aws::read_only::ReadOnlyCredentials> {
+    issue_mcp_credentials_with(authenticated, |request, source| {
+        crate::auth::aws::read_only::issue_credentials_for_client(request, client, source)
+    })
+    .await
+}
+
+async fn issue_mcp_credentials_with<'a, F>(
+    authenticated: &'a crate::config::AuthenticatedMcpRequest<'_>,
+    issue: impl FnOnce(&'a crate::config::AuthorizedReadOnlyRequest, CredentialProcessOutput) -> F,
+) -> Result<crate::auth::aws::read_only::ReadOnlyCredentials>
+where
+    F: std::future::Future<Output = Result<crate::auth::aws::read_only::ReadOnlyCredentials>>,
+{
+    let (source, guard) = load_source_credentials(
+        authenticated.profile_name(),
+        authenticated.profile(),
+        RefreshOptions {
+            quiet: true,
+            headless: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    drop(guard);
+    issue(authenticated.request(), source).await
+}
+
+#[derive(Default)]
+struct RefreshOptions {
+    refresh: bool,
+    quiet: bool,
+    headless: bool,
+    no_sandbox: bool,
+    allow_insecure: bool,
+}
+
+async fn load_source_credentials(
+    profile_name: &str,
+    profile: &Profile,
+    options: RefreshOptions,
+) -> Result<(
+    CredentialProcessOutput,
+    Option<crate::auth::credentials::CredentialRefreshGuard>,
+)> {
     // Valid stored credentials need no lock, so they are returned without
     // waiting behind another process's browser sign-in (#23).
-    let profile_name = args.profile.as_str();
     let session_duration = profile.azure.session_duration;
     let identity = crate::auth::credentials::credential_identity(
         &profile.azure.tenant_id,
@@ -53,41 +139,38 @@ pub async fn execute(args: &Args) -> Result<()> {
         profile_name,
         &identity,
         session_duration,
-        refresh,
+        options.refresh,
     )? {
-        write_credentials_json(&creds)?;
-        return Ok(());
+        return Ok((creds, None));
     }
 
     // On a miss, check again after taking the process lock so waiters see the
     // credentials persisted by the previous holder before considering another
     // browser. The guard is kept until the credentials are written to stdout.
-    let quiet = args.quiet;
-    let (credentials, _refresh_guard) = crate::auth::credentials::refresh_under_lock(
+    let (credentials, refresh_guard) = crate::auth::credentials::refresh_under_lock(
         profile_name,
         || {
             crate::auth::credentials::try_load_credentials(
                 profile_name,
                 &identity,
                 session_duration,
-                refresh,
+                options.refresh,
             )
         },
         move || async move {
             refresh_credentials(
                 profile_name,
                 profile,
-                quiet,
-                cli_headless,
-                cli_no_sandbox,
-                cli_allow_insecure,
+                options.quiet,
+                options.headless,
+                options.no_sandbox,
+                options.allow_insecure,
             )
             .await
         },
     )
     .await?;
-    write_credentials_json(&credentials)?;
-    Ok(())
+    Ok((credentials, Some(refresh_guard)))
 }
 
 /// Credentials expired or missing: re-authenticate with the browser and
@@ -101,7 +184,7 @@ async fn refresh_credentials(
     cli_allow_insecure: bool,
 ) -> Result<CredentialProcessOutput> {
     // Credentials expired or missing — auto-login
-    tracing::info!("Credentials expired, attempting automatic re-authentication");
+    tracing::info!("No reusable AWS credentials found; attempting automatic re-authentication");
     profile.validate_app_id_uri(profile_name)?;
     profile.validate_role_arn(profile_name)?;
 
@@ -124,15 +207,25 @@ async fn refresh_credentials(
     // default to true (unless the CLI flag or profile config explicitly overrides).
     let headless = cli_headless || profile.headless.unwrap_or(true);
     let no_sandbox = cli_no_sandbox || profile.no_sandbox.unwrap_or(false);
-    let allow_insecure =
-        cli_allow_insecure || profile.allow_insecure_remote_chrome.unwrap_or(false);
+    // The persisted setting allows ws:// only to loopback; the flag, any host.
+    let allow_insecure = crate::browser::chromium::InsecureRemoteChrome::resolve(
+        cli_allow_insecure,
+        profile.allow_insecure_remote_chrome.unwrap_or(false),
+    );
     let remember_me = profile.remember_me.unwrap_or(true);
 
     // Pre-flight: when using local Chrome for re-auth, verify a session exists.
     // Skip this check when CHROME_REMOTE_URL is set (remote Chrome manages its own sessions).
     let using_remote = std::env::var("CHROME_REMOTE_URL").is_ok();
-    if headless && remember_me && !using_remote {
-        let has_cookies = AzureLoginBrowser::has_cookie_store(profile_name);
+    let has_cookies = !using_remote && AzureLoginBrowser::has_cookie_store(profile_name);
+    validate_headless_session_policy(
+        profile_name,
+        headless,
+        remember_me,
+        using_remote,
+        has_cookies,
+    )?;
+    if headless && !using_remote {
         let has_session = config::chromium_data_dir(profile_name)
             .map(|d| d.exists())
             .unwrap_or(false);
@@ -159,6 +252,7 @@ async fn refresh_credentials(
         role_arn: Some(role_arn),
         region: profile.region.clone(),
         session_duration: profile.azure.session_duration,
+        session_policy: None,
         headless,
         no_sandbox,
         remember_me,
@@ -175,9 +269,59 @@ async fn refresh_credentials(
     Ok(outcome.credentials)
 }
 
+/// Refuse a local headless refresh that cannot sign in.
+///
+/// With `remember_me = false`, Chrome starts from a temporary profile, so the
+/// only session it can use is a saved cookie store (`cookies.enc`, for example
+/// from a remote Chrome sign-in), injected into that profile. Without one the
+/// headless browser could only time out. Remote Chrome manages its own session.
+fn validate_headless_session_policy(
+    profile_name: &str,
+    headless: bool,
+    remember_me: bool,
+    using_remote: bool,
+    has_cookie_store: bool,
+) -> Result<()> {
+    if headless && !remember_me && !using_remote && !has_cookie_store {
+        return Err(AwzarsError::Config(format!(
+            "Profile '{profile_name}' sets remember_me = false and has no saved browser \
+             session, so a local headless refresh cannot sign in. Set remember_me = true and run \
+             `awzars login --profile {profile_name} --remember-me`, or set headless = false \
+             to sign in using a visible browser."
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "credential_process_mcp_tests.rs"]
+mod mcp_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_headless_refresh_requires_session_persistence() {
+        let error =
+            validate_headless_session_policy("work", true, false, false, false).unwrap_err();
+        assert!(matches!(error, AwzarsError::Config(_)));
+        assert!(error.to_string().contains("remember_me = false"));
+        for (headless, remembered, remote) in [
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            validate_headless_session_policy("work", headless, remembered, remote, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_cookie_store_allows_headless_refresh_without_remember_me() {
+        // remember_me = false starts Chrome from a temporary profile; a saved
+        // cookies.enc is injected into it, so the refresh can still sign in.
+        validate_headless_session_policy("work", true, false, false, true).unwrap();
+    }
 
     #[tokio::test]
     async fn cached_credential_process_does_not_wait_for_the_refresh_lock() {

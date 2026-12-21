@@ -2,7 +2,7 @@
 # Revs are bumped with `pre-commit autoupdate` in a normal pull request.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
     hooks:
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
@@ -14,11 +14,14 @@ repos:
       - id: check-toml
       - id: detect-private-key
       - id: check-added-large-files
+        # The bundled AWS read-only action catalog (~1.5 MB) and its review-only
+        # exclusion list (~1.1 MB) are intentional.
+        exclude: ^src/auth/aws/read_only/catalog(-excluded)?\.json$
 
-  - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.1
+  - repo: https://github.com/betterleaks/betterleaks
+    rev: bc75d2b1c15aa90276023ec7fd4c61ef5853af76 # frozen: v2.0.3
     hooks:
-      - id: gitleaks
+      - id: betterleaks
 
   - repo: local
     hooks:

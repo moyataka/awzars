@@ -4,276 +4,132 @@
   <img src="assets/logo.jpeg" alt="awzars logo" width="200"/>
 </p>
 
-A Rust alternative to [aws-azure-login](https://github.com/aws-azure-login/aws-azure-login) for the same job: Azure AD / Entra ID single sign-on into AWS.
+awzars signs you in to Entra ID (Azure AD) through a browser, exchanges the
+SAML assertion for temporary AWS credentials with `AssumeRoleWithSAML`, and
+hands them to the AWS CLI and SDKs through `credential_process`. It does the
+job of [aws-azure-login](https://github.com/aws-azure-login/aws-azure-login)
+as a single Rust binary: no Node.js, no bundled Chromium, and credentials in
+the OS keyring instead of `~/.aws/credentials`.
 
-Automates Azure AD authentication and exchanges SAML assertions for AWS
-temporary credentials via the AWS CLI `credential_process` protocol — as a
-single ~15 MB static musl-linked binary with no Node.js, no `node_modules`,
-and no GLIBC dependency. Runs unmodified on Alpine, distroless, and any
-glibc host.
+- [Why switch](#why-switch) and [honest tradeoffs](#honest-tradeoffs)
+- [Install](#install), [quickstart](#quickstart),
+  [migrating from aws-azure-login](#migrating-from-aws-azure-login)
+- Guides: [AWS CLI integration](docs/credential-process.md),
+  [configuration reference](docs/configuration.md),
+  [remote Chrome](docs/remote-chrome.md),
+  [restricted sessions](docs/restricted-sessions.md),
+  [headless keyring unlock](docs/headless-keyring.md),
+  [command-line reference](docs/cli.md),
+  [comparison with other tools](docs/comparison.md)
 
-## Origin
+## Why switch
 
-awzars was built by reading the original
-[aws-azure-login](https://github.com/aws-azure-login/aws-azure-login) (Node.js,
-Puppeteer-based) source tree end to end with Claude Opus 4.6–4.7 (Anthropic's
-coding model) and re-expressing the same SAML federation flow in idiomatic Rust.
+<!-- COMPARISON: filled from sourced research -->
 
-The Azure SAML AuthnRequest construction, the role-extraction parsing, and the
-overall login pipeline shape follow the original's behavior. The storage,
-cryptography, browser-automation, and terminal-UI layers are written from
-scratch in Rust.
+| | awzars | aws-azure-login | az2aws | saml2aws (AzureAD) | Leapp |
+|---|---|---|---|---|---|
+| Runtime, install | Single binary (Rust), static on Linux | Node.js v12+; npm, Docker, Snap | Node.js; npm, or binaries bundling Node; mise, Docker | Go binary; Homebrew, Chocolatey, releases | Electron desktop app + CLI |
+| Sign-in engine | Installed Chrome/Chromium/Edge over DevTools; you sign in in the window | Puppeteer with its own Chromium; fills in the form (`cli`/`gui`/`debug` modes) | `puppeteer-core` with installed Chrome/Edge/Chromium | Plain HTTP scraping, no browser | Not stated |
+| MFA | Whatever the sign-in page offers in that browser window | Code, mobile approval, number match, passwordless phone | Same as aws-azure-login plus one-time code; passkeys and device compliance need `gui` | PhoneAppOTP, PhoneAppNotification, OneWaySMS | Not stated |
+| AWS credentials kept in | OS keyring | `~/.aws/credentials` | `~/.aws/credentials`; 0600 cache in `credential_process` mode | AWS credentials file | Not stated |
+| Password stored | No; typed in the browser | No (optional env var) | No (optional env var) | Yes, OS keychain by default | Not stated |
+| `credential_process` | Yes | No (open issue #185) | Yes | Yes | Optional; needs the desktop app |
+| Session reuse | Encrypted saved cookies or persistent Chrome profile | Persistent Chromium profile ("Stay logged in") | Credential cache, used while over 11 min remain | `--cache-saml` (5 min) | Not stated |
+| Unattended refresh | Headless Chrome with the saved session, or remote Chrome | `--all-profiles --no-prompt` (cron) | `credential_process` mode never prompts | Not stated | Not stated |
+| Role chaining | Via AWS CLI `source_profile` | Not stated | Not stated | `exec --exec-profile` | Not stated |
+| IdPs | Entra ID | Entra ID | Entra ID | About 13 | 7 |
+| Platforms | Release archives for Linux x86_64 and macOS arm64; no Windows | Node.js, Docker, Snap | Linux, macOS, Windows x64 binaries | Release binaries, Homebrew, Chocolatey | Desktop app |
+| GovCloud, China | No | Yes | Yes | Not stated | Not stated |
+| Latest release | v1.1.0 (2026-12-22) | v3.6.3 (2023-12-14); npm 3.6.4 (2024-08-30) | v2.2.4 (2026-12-14) | v2.36.19 (2025-03-13) | v0.26.1 (2024-06-06) |
+| License | MIT | MIT | MIT | MIT | MPL-2.0 |
 
-awzars is a sibling project, not a fork or a drop-in swap — aws-azure-login
-remains the mature, widely-deployed option.
+As of 2026-12-21, from each project's README, source and releases:
+[aws-azure-login](https://github.com/aws-azure-login/aws-azure-login),
+[az2aws](https://github.com/kuma0128/az2aws),
+[saml2aws](https://github.com/Versent/saml2aws),
+[Leapp](https://github.com/Noovolari/leapp). Per-tool notes, issue links and
+where each fact comes from: [docs/comparison.md](docs/comparison.md).
 
-## Why you might pick awzars
-
-| Dimension | aws-azure-login | awzars |
-|---|---|---|
-| Runtime | Node.js + `node_modules` (~100 MB) | Single static binary (~15 MB, musl) |
-| Browser | Puppeteer (bundles its own Chromium) | chromiumoxide (uses system Chrome) |
-| TLS | OpenSSL (system) | rustls + aws-lc-rs (vendored) |
-| AWS SDK | `aws-sdk` v2 (JS) | official `aws-sdk-sts` (Rust) |
-| Credential storage | Plaintext file (`~/.aws/credentials`) | OS keyring (macOS Keychain / Linux Secret Service) |
-| Cold-start latency | ~2 s (Node.js + V8 warm-up) | ~50 ms |
-| Installation | `npm install -g` | `cp` one binary |
-| Memory zeroing | Best-effort GC | `zeroize` (Drop-based) on every secret |
-| Cookie persistence | n/a (or plaintext) | ChaCha20-Poly1305 with rotating keyring-backed keys |
-| AI-agent fence | n/a | Opt-in per-profile password lock + `CLAUDECODE` / `AI_AGENT` consent gate |
-| TUI config manager | n/a | `awzars tui` (full CRUD on `<config-dir>/config.toml` and `~/.aws/config`) |
-| Headless re-auth | Manual flag plumbing | Automatic in `credential-process` via saved cookies |
-| Remote Chrome | Limited | `CHROME_REMOTE_URL`; `ws://` only behind an explicit flag (`wss://` not usable yet, see [Remote Chrome](#remote-chrome)) |
+<!-- /COMPARISON -->
 
 ## Honest tradeoffs
 
-- **Younger codebase.** aws-azure-login has years of production miles across
-  many Azure tenant configurations. awzars handles the common federation
-  setups but you may hit edge cases (custom Conditional Access policies,
-  unusual MFA providers, exotic SAML claim shapes) that the original has
-  already absorbed. If awzars trips on your tenant, aws-azure-login is the
-  pragmatic fallback.
-- **No client-side XML-DSIG verification** of the SAML assertion. Integrity is
-  delegated to TLS-to-Azure plus AWS STS re-verification inside
-  `AssumeRoleWithSAML`. This matches aws-azure-login's behavior, but a
-  client-side check would still be additional defense in depth, and a vetted
-  Rust XML-DSIG implementation is not yet available.
-- **System Chrome required.** awzars does not bundle Chromium (deliberately —
-  bundling would defeat the static-binary value proposition). You need a
-  Chrome, Chromium, or Edge install on the host, or a remote Chrome via
-  `CHROME_REMOTE_URL`.
-- **Linux-first start-time binding.** A terminal-session unlock token records
-  the session leader's start time from `/proc/<sid>/stat` on Linux. On macOS
-  it is read with `proc_pidinfo`, which usually cannot read the root-owned
-  `login` session leader, so there the token relies on the session id, the
-  boot binding and the TTL (documented in `SECURITY_AUDIT.md` as `L-2`).
-- **macOS (Apple Silicon) and Linux only.** Windows is not supported yet.
+- **Younger codebase.** aws-azure-login has been in use since 2016 across many
+  tenant configurations. awzars handles common federation setups, but you may
+  hit edge cases (Conditional Access policies, unusual SAML claim shapes). If
+  awzars fails on your tenant, try one of the other tools.
+- **No terminal-only sign-in.** The first sign-in, and any sign-in after the
+  Entra ID session expires, needs a browser window you can use, local or
+  remote. Headless refresh only works with a saved session.
+- **No client-side XML-DSIG verification** of the SAML assertion. Integrity
+  rests on TLS to Entra ID and on AWS STS verifying the assertion in
+  `AssumeRoleWithSAML`. aws-azure-login does the same, but a client-side check
+  would add defense in depth; no vetted Rust XML-DSIG implementation exists yet.
+- **System Chrome required.** awzars does not bundle Chromium. You need
+  Chrome, Chromium or Edge on the host, or a remote Chrome.
+- **Remote Chrome is unencrypted.** `wss://` cannot connect in this build, so
+  remote Chrome runs over `ws://`, which should only go through a loopback port
+  such as an SSH tunnel.
+- **The OS keyring must be unlocked.** Over SSH, or after a reboot, the keyring
+  is often locked and credentials cannot be read or saved until you unlock it
+  ([Linux](docs/headless-keyring.md), [macOS](docs/credential-process.md#os-keyring-locked-ssh-sessions-after-a-reboot)).
+- **Linux-first start-time binding.** Terminal-session unlock tokens record
+  the session leader's start time on Linux. On macOS this usually cannot be
+  read, so tokens rely on the session id, the boot binding and the TTL (`L-2`
+  in `SECURITY_AUDIT.md`).
+- **macOS on Apple Silicon and Linux only.** Windows is not supported. Pre-built
+  binaries exist for Linux x86_64 and macOS arm64; other Linux architectures
+  build from source.
 - **Commercial AWS partition only.** Sign-in goes through
-  `signin.aws.amazon.com`, so roles must be in the `aws` partition. Role ARNs
-  in `aws-cn` (China) or `aws-us-gov` (GovCloud) are rejected when you enter
-  them (`configure`, `--role-arn`, the TUI) and when `login` or
-  `credential-process` reads one from `config.toml`. Roles in those
-  partitions in the SAML assertion are not offered, and an assertion that has
-  only such roles is rejected.
-- **No Node.js plugin ecosystem.** If your workflow extends aws-azure-login
-  via a Node.js wrapper, you'll need to re-shape that integration around the
-  CLI surface.
+  `signin.aws.amazon.com`. Role ARNs in `aws-cn` or `aws-us-gov` are rejected,
+  and such roles in the SAML assertion are not offered.
+- **No Node.js plugin ecosystem.** If you wrap aws-azure-login in Node.js code,
+  you will have to rebuild that integration around the awzars CLI.
+- **Where other tools are stronger.** saml2aws supports about 13 IdPs and its AzureAD provider needs no
+  browser, so it runs where Chrome cannot be installed. az2aws ships Windows
+  binaries, reads aws-azure-login profile keys, and documents authenticated
+  proxies and MDM-managed browsers. Both Node tools document GovCloud and
+  China. Details in [docs/comparison.md](docs/comparison.md#where-other-tools-are-stronger).
+- **You may not need a SAML tool at all.** AWS says "AWS IAM Identity Center is
+  now the recommended solution" for Azure AD federation
+  ([AWS Security Blog](https://aws.amazon.com/blogs/security/how-to-automate-saml-federation-to-multiple-aws-accounts-from-microsoft-azure-active-directory/)).
+  With Identity Center the AWS CLI signs in with `aws sso login`; moving there
+  needs changes on the AWS side.
 
-## Migrating from aws-azure-login
+## Origin
 
-awzars and aws-azure-login can coexist on the same machine pointing at the
-same `~/.aws/config` — the two never share state, so you can flip one
-profile at a time and roll back by editing the `credential_process` line.
+awzars was built by reading the
+[aws-azure-login](https://github.com/aws-azure-login/aws-azure-login) source
+(Node.js, Puppeteer) end to end and re-expressing the same SAML federation flow
+in Rust. The AuthnRequest construction, the role parsing and the shape of the
+login pipeline follow the original. Storage, cryptography, browser automation
+and the terminal UI are new code.
 
-| aws-azure-login | awzars equivalent |
-|---|---|
-| `aws-azure-login --configure --profile work` | `awzars configure --profile work` |
-| `aws-azure-login --profile work` | `awzars login --profile work` |
-| `aws-azure-login --no-prompt --profile work` | `awzars login --headless --remember-me --profile work` |
-| `credential_process = aws-azure-login --no-prompt --profile work` (in `~/.aws/config`) | `credential_process = /usr/local/bin/awzars credential-process --profile work` |
-| Stored credentials in `~/.aws/credentials` | Stored in OS keyring (`awzars clear-cache` to drop, `awzars delete-profile` for a full wipe) |
-
-## AI security review
-
-This codebase was reviewed by two LLMs as a defense-in-depth complement to the
-human review:
-
-- **Anthropic Claude Opus 4.7** — primary code author; ran a full read-through
-  of credential, cookie, config, browser, SAML, lock, and AWS-config write
-  paths.
-- **OpenAI GPT-5.5** — independent security check (second pass alongside Opus
-  4.7) via the Codex CLI.
-
-Both checked the documented threat model — see
-[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for the full scope and current
-findings:
-
-- **No** critical, high, medium, or low exploitable issues identified.
-- Accepted residual risks (M-2: failure-counter is same-UID resettable;
-  L-2: start-time binding is Linux-first; L-8: `config.toml` follows symlinks
-  inside the `0o700` config dir; L-9: unlock scope under AI agents) — each
-  documented with the threat-model reasoning for accepting them.
-
-The audit covers the Rust source. Chromium runtime exploitation,
-rustls/ring/aws-lc-rs primitives, and OS-keyring implementations are out of
-scope and delegated to their upstreams.
-
-LLM review complements but does not replace human review or formal audit.
-
-## Build from source
-
-awzars is a single Cargo workspace with no `build.rs` magic and no system
-package dependencies on the static-build path. The default release target
-is a static musl-linked Linux binary; native builds on macOS and glibc Linux
-work too and are convenient for development.
-
-**Supported platforms:** macOS on Apple Silicon (arm64; Intel macOS is not
-supported) and Linux (glibc, or
-the static musl build). Windows is not supported yet: the session-lock code
-uses Unix-only APIs (`nix` termios and `getsid`), so the crate does not build
-for Windows, and CI does not build it.
-
-### 1. Get the source
-
-```bash
-git clone https://github.com/moyataka/awzars
-cd awzars
-```
-
-### 2. Install the Rust toolchain
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup toolchain install stable      # 1.91.1 or newer (required by the AWS SDK crates in Cargo.lock)
-```
-
-### 3a. Static musl build (recommended for distribution)
-
-`cargo-zigbuild` + `zig` is the lightest path — no Docker, no cross-libc
-toolchain. The output is the same ~15 MB statically-linked binary that
-runs on Alpine, distroless, and any glibc host without modification.
-
-```bash
-# One-time tooling install
-pip install ziglang cargo-zigbuild
-rustup target add x86_64-unknown-linux-musl
-
-# Build
-cargo zigbuild --release --target x86_64-unknown-linux-musl
-
-# Test
-cargo zigbuild --test '*' --target x86_64-unknown-linux-musl
-
-# Output
-ls -lh target/x86_64-unknown-linux-musl/release/awzars
-file   target/x86_64-unknown-linux-musl/release/awzars   # → "statically linked"
-```
-
-For aarch64 hosts (Apple Silicon, ARM servers), substitute
-`aarch64-unknown-linux-musl` everywhere above.
-
-### 3b. Native development build
-
-For day-to-day development on macOS or glibc Linux, a plain
-`cargo build` is fastest — it picks up your host's linker and skips the
-musl toolchain entirely.
-
-```bash
-cargo build              # debug build
-cargo build --release    # optimized
-cargo run -- login       # build + run in one step
-cargo test               # run the test suite
-```
-
-**Native build prerequisites by host:**
-
-- **macOS** — Xcode Command Line Tools (`xcode-select --install`). No
-  Homebrew packages needed; `keyring-rs` uses the `Security.framework`
-  bindings shipped with the OS.
-- **Linux (glibc)** — `gcc` or `clang`. The vendored `libdbus` (pulled in
-  for the Secret Service keyring backend) compiles from source as part
-  of the cargo build, so you do **not** need `libdbus-1-dev` installed.
-
-### 4. Verify the build
-
-```bash
-./target/release/awzars --version
-./target/release/awzars --help
-
-# For the musl build, confirm the static-linkage promise:
-ldd target/x86_64-unknown-linux-musl/release/awzars
-# → "not a dynamic executable"
-```
-
-### 5. Quality gates run in CI
-
-CI runs these for every push and pull request to `dev` and `main` (and
-weekly): `cargo fmt` on Linux, clippy and tests on Linux and macOS, plus a
-static musl build and `cargo deny`. Windows is not built in CI yet.
-
-```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo deny check          # advisories, licences, bans (openssl, native-tls), sources
-```
-
-Before opening an issue or pull request, read [CONTRIBUTING.md](CONTRIBUTING.md).
+awzars is a separate project, not a fork or a drop-in replacement;
+aws-azure-login remains the mature, widely deployed option.
 
 ## Install
 
 ### Pre-built binary
 
-Each snippet resolves to the latest release that actually ships that
-platform's asset, so a release containing only one of the two binaries is
-handled correctly.
-
-**macOS (Apple Silicon M1/M2/M3)**
+Pick the target and install the newest release that ships it:
 
 ```bash
+TARGET=x86_64-unknown-linux-musl   # Linux x86_64, static; or aarch64-apple-darwin (macOS, Apple Silicon)
 URL=$(curl -fsSL https://api.github.com/repos/moyataka/awzars/releases \
-  | grep '"browser_download_url".*aarch64-apple-darwin' \
-  | head -1 | cut -d'"' -f4)
-[ -n "$URL" ] || { echo "no macOS Apple Silicon asset in recent releases"; exit 1; }
+  | grep "\"browser_download_url\".*$TARGET" | head -1 | cut -d'"' -f4)
+[ -n "$URL" ] || { echo "no $TARGET asset in recent releases"; exit 1; }
 curl -fsSL "$URL" | tar -xz
 sudo install -m 0755 awzars /usr/local/bin/awzars
 ```
 
-**Linux x86\_64 (static, no GLIBC dependency)**
-
-```bash
-URL=$(curl -fsSL https://api.github.com/repos/moyataka/awzars/releases \
-  | grep '"browser_download_url".*x86_64-unknown-linux-musl' \
-  | head -1 | cut -d'"' -f4)
-[ -n "$URL" ] || { echo "no Linux x86_64 musl asset in recent releases"; exit 1; }
-curl -fsSL "$URL" | tar -xz
-sudo install -m 0755 awzars /usr/local/bin/awzars
-```
-
-The Linux musl binary runs unmodified on Alpine, distroless, and any glibc host.
-
-### How releases are built
-
-Releases are built by GitHub Actions, not on a maintainer's machine. Pushing
-a `vX.Y.Z` tag on `main` runs
-[`.github/workflows/release.yml`](.github/workflows/release.yml), which:
-
-1. checks that the tag matches the version in `Cargo.toml` and runs the tests;
-2. builds the macOS (Apple Silicon) binary natively and the static Linux
-   binary with `cargo zigbuild`;
-3. packages each as `awzars-vX.Y.Z-<target>.tar.gz` (just the `awzars`
-   binary), writes `SHA256SUMS` and records a
-   [build provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
-   for each archive;
-4. creates a **draft** release with the notes from `CHANGELOG.md`. A
-   maintainer reviews it and publishes it.
-
-The macOS binary is not signed or notarized.
+The Linux binary has no glibc dependency and runs on Alpine, distroless and
+any glibc host.
 
 ### Verify a download
 
-Download the archive and `SHA256SUMS` from the release page, then check the
-checksum and, with the [GitHub CLI](https://cli.github.com/), the provenance:
+Download the archive and `SHA256SUMS` from the release, check the checksum,
+and check the build provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 TAG=vX.Y.Z
@@ -286,431 +142,348 @@ gh attestation verify "$ASSET" --repo moyataka/awzars \
   --source-ref "refs/tags/$TAG"
 ```
 
-With these flags, `gh attestation verify` checks that this exact archive was
-attested by the `release.yml` workflow of `moyataka/awzars`, in a run started
-by the `$TAG` tag. It shows where and from which tag the archive was built,
-not that the code is correct.
+`gh attestation verify` with these flags checks that this archive was attested
+by the `release.yml` workflow of `moyataka/awzars`, in a run started by the
+`$TAG` tag. It shows where and from which tag the archive was built, not that
+the code is correct. Releases up to v1.0.4 were built by hand and have no
+attestation (only v1.0.4 ships a `SHA256SUMS`).
 
-Releases up to v1.0.4 were built by hand and have no attestation (only v1.0.4
-ships a `SHA256SUMS`).
+### How releases are built
+
+Pushing a `vX.Y.Z` tag on `main` runs
+[`.github/workflows/release.yml`](.github/workflows/release.yml): it checks the
+tag against `Cargo.toml`, runs `cargo deny check` and the tests, builds both
+binaries, writes `SHA256SUMS`, records a
+[build provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
+per archive and creates a draft release that a maintainer publishes. The macOS
+binary is not signed or notarized.
 
 ### From source
 
-After building (see **Build from source** above):
+Rust 1.94.1 or newer. On macOS you need the Xcode Command Line Tools; on Linux,
+`gcc` or `clang` (the Secret Service library is built from source, so
+`libdbus-1-dev` is not needed).
 
 ```bash
-# System-wide
-sudo install -m 0755 target/x86_64-unknown-linux-musl/release/awzars /usr/local/bin/awzars
-
-# Per-user, no sudo
-install -m 0755 -D target/x86_64-unknown-linux-musl/release/awzars ~/.local/bin/awzars
+git clone https://github.com/moyataka/awzars
+cd awzars
+cargo build --release
+mkdir -p ~/.local/bin && install -m 0755 target/release/awzars ~/.local/bin/awzars
 ```
 
-### Verify
+Static Linux build, as used for releases:
 
 ```bash
-awzars --version
-awzars --help
+pip install ziglang cargo-zigbuild
+rustup target add x86_64-unknown-linux-musl
+cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```
 
-## Use
+The checks CI runs are listed in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-### Quickstart
+## Quickstart
+
+You need the Entra ID tenant ID, the App ID URI of the AWS Enterprise
+Application (often `https://signin.aws.amazon.com/saml`), and optionally the
+role ARN you want.
 
 ```bash
-awzars configure                          # 1. set tenant ID, app ID URI, role ARN
-awzars login --remember-me                # 2. log in via browser, persist the session
-printf '[profile work]\ncredential_process = /usr/local/bin/awzars credential-process --profile work\n' >> ~/.aws/config
-aws s3 ls --profile work                  # 3. AWS CLI now refreshes credentials silently
+awzars --profile work configure            # answer Yes to "Stay logged in?"
+awzars --profile work login --remember-me  # browser sign-in, MFA; saves the session
 ```
 
-### 1. Configure a profile
-
-```bash
-awzars configure
-```
-
-Prompts for Azure AD tenant ID, app ID URI, optional default role ARN, and session duration; writes `<config-dir>/config.toml` (mode `0o600` on Unix). See [Configuration](#configuration) for your platform's directory.
-
-### 2. Login
-
-```bash
-awzars login
-```
-
-Opens a browser, performs Azure AD login (MFA supported), extracts the SAML
-assertion, calls `AssumeRoleWithSAML`, and caches the resulting AWS
-credentials in the OS keyring + in-memory cache.
-
-Cached credentials refresh when 15 minutes or less remain, matching the AWS
-SDK's advisory refresh window. Sessions shorter than 30 minutes use half the
-session duration instead, so a 15-minute session is reused from the cache
-until 7.5 minutes remain. Session duration defaults to the profile's setting
-(one hour if unset); `--session-duration` overrides it and forces a fresh
-login. Cached credentials are always judged by the profile's session duration,
-even when they came from a login with a different `--session-duration`.
-
-`AWZARS_AZURE_TENANT_ID` and `AWZARS_AZURE_APP_ID_URI` supply defaults for
-`--azure-tenant` and `--azure-app` in login and configure. Explicit flags take
-precedence. The common Azure SDK variables `AZURE_TENANT_ID` and
-`AZURE_APP_ID_URI` are ignored.
-
-Login overrides (`--role-arn`, `--azure-tenant`, or `--azure-app`) always
-authenticate afresh. Their credentials are returned for that invocation only;
-the profile's cached credentials and saved role remain unchanged.
-
-If the profile's saved `role_arn` is no longer in the SAML assertion (for
-example, the role was renamed), an interactive `login` warns and opens the
-role picker; when only one role remains it asks y/N before using it. It then
-asks whether to save the chosen role to the profile (default No). If you
-decline, the credentials serve that login only and nothing is stored. A role
-passed with `--role-arn` is never replaced. Without a terminal
-(`credential-process`, `login --credential-process`, or piped stdin/stdout)
-the command fails with exit code `3`, lists up to five of the closest
-available roles, and says how to fix the profile. `awzars list-roles` shows
-every role and notes when the configured one is missing.
-
-Useful flags:
-
-```bash
-awzars login --role-arn arn:aws:iam::123456789012:role/MyRole   # skip role selector
-awzars login --force-refresh                                    # bypass cache
-awzars login --remember-me                                      # persist browser session
-awzars login --headless --remember-me                           # silent re-auth using saved session
-awzars login --output json                                      # machine-readable output
-awzars login --session-remember                                 # persist AI consent for this shell (default: ask each call)
-awzars login --show-secrets                                     # debug only — see warning below
-```
-
-> **`--show-secrets` warning.** Prints live access keys to stdout (shell scrollback, paste buffer, `tmux`/`screen` logs). Use only for hand-debugging — wire AWS CLI through `credential-process` for normal use.
-
-### 3. Wire up the AWS CLI
-
-Add to `~/.aws/config`:
+Add the AWS profile to `~/.aws/config`:
 
 ```ini
 [profile work]
 credential_process = /usr/local/bin/awzars credential-process --profile work
-region = us-east-1
+region = eu-west-1
 ```
-
-Then use the AWS CLI normally — awzars is invoked transparently and refreshes silently using saved session cookies:
 
 ```bash
-aws s3 ls --profile work
-aws ec2 describe-instances --profile work
+aws sts get-caller-identity --profile work
 ```
 
-Requires `awzars login --remember-me` once first to establish the persistent browser session.
+From now on the AWS CLI runs awzars whenever it needs credentials. awzars
+returns the stored ones while they are valid and otherwise signs in again with
+headless Chrome and the saved session. When that session expires, run the
+`login --remember-me` line again. More in
+[AWS CLI integration](docs/credential-process.md), including a second role
+through `source_profile`.
 
-### TUI config manager
+## Login
+
+`awzars login` signs in, stores the credentials in the OS keyring and prints
+them (secrets masked unless `--show-secrets`). You rarely need it after the
+first time, except to sign in again.
+
+```bash
+awzars login --role-arn arn:aws:iam::123456789012:role/MyRole  # this role, this time only
+awzars login --force-refresh                                   # ignore stored credentials
+awzars login --headless --remember-me                          # re-auth with the saved session
+awzars login --output json                                     # text (default), json or table
+```
+
+- Stored credentials are reused until 15 minutes before expiry, or half the
+  session for sessions under 30 minutes. `--session-duration` overrides the
+  profile's `session_duration` (default 3600 s) and forces a fresh sign-in.
+- `--role-arn`, `--azure-tenant` and `--azure-app` always sign in afresh; their
+  credentials are returned for that call only and not stored.
+- With no saved role, login shows a role picker and saves your choice. If the
+  saved role is gone from the assertion, it asks before saving a new one;
+  without a terminal it fails with exit code 3 and lists the closest roles.
+- If the keyring refuses to save, login still prints the credentials and warns.
+- Ctrl-C or SIGTERM closes a Chrome that awzars started and removes its
+  temporary profile. A remote Chrome stays open.
+
+> **`--show-secrets`** prints live access keys to the terminal, where they end
+> up in scrollback and terminal logs. Use it only for debugging.
+
+## Migrating from aws-azure-login
+
+The two tools keep separate state and can run side by side, so you can switch
+one AWS profile at a time and roll back by editing `~/.aws/config`. The
+[migration guide](docs/migrating-from-aws-azure-login.md) maps the `azure_*`
+keys to awzars settings and walks through each step. When you switch a
+profile, remove its section from `~/.aws/credentials`, because the AWS CLI
+prefers static keys there over `credential_process`.
+
+## TUI config manager
 
 ```bash
 awzars tui
 ```
 
-Full-screen terminal UI (ratatui) with two tabs:
+A full-screen editor with two tabs: awzars profiles (`config.toml`) and AWS
+profiles (`~/.aws/config`, or `aws_config_path`). AWS profiles linked to awzars
+can be added, edited and deleted; others (SSO, static keys) can be edited but
+not deleted. Assume-role profiles (`source_profile` + `role_arn`) get their own
+form with `role_session_name`. Key bindings are shown on screen (`?` for
+help); `q` quits, `Esc` does not. `/` filters the current tab's list by
+profile name (case-insensitive); `Enter` keeps the filter while you work on
+the filtered list, and `Esc` clears it.
 
-- **awzars profiles** (`<config-dir>/config.toml`) — full CRUD
-- **AWS config** (`~/.aws/config`) — full CRUD for awzars-linked profiles,
-  edit-only for others (SSO / static / assume-role)
+awzars profile names cannot be changed, because the browser session, password
+lock and AWS links belong to the name. To rename one, clone it, update the AWS
+links, then delete the old profile. The profile form also has the toggles described in the
+[configuration reference](docs/configuration.md#profile-settings).
 
-Key bindings: `↑/↓/j/k` navigate, `a` add, `e`/`Enter` edit, `d` delete,
-`Tab`/`Shift+Tab` switch tabs, `Ctrl+S` save, `Ctrl+D` clear focused field,
-`Esc` cancel, `q` quit.
+## Profile lock and AI-consent gate
 
-Adding or renaming to an existing name is rejected. Existing awzars profile
-names are read-only because browser sessions, password locks, and AWS links
-belong to that name. To change one, clone the profile under a new name, set
-its password lock if needed, update the AWS links, and then delete the old
-profile to clean up its saved state.
-
-Assume-role profiles (`source_profile` + `role_arn`) get a dedicated form
-that exposes `role_session_name` alongside the source-profile autocomplete,
-so the entry written into `~/.aws/config` is complete without a follow-up
-hand-edit.
-
-### Profile lock (optional, opt-in)
+An optional gate in front of `login`, `credential-process`, `list-roles` and
+`read-only` (without an MCP client). It is meant to stop AI coding agents from
+using your AWS access without a human checkpoint.
 
 ```bash
-awzars --profile work set-password                  # require a password for credential ops on profile "work"
-awzars --profile work unlock                        # unlock for the current terminal session (default 8h TTL)
-awzars --profile work unlock --allow-ai             # also allow AI agents in this session to use it
-awzars --profile work unlock --ttl-hours 24         # raise the TTL (soft cap 24h)
-awzars --profile work unlock --ttl-hours 72 --allow-long-ttl  # opt-in beyond 24h, hard cap 720h (30 days)
-awzars --profile work unlock --no-expire            # no time limit (see below)
-awzars --profile work lock                          # drop this session's unlock token
-awzars --profile work set-password --remove         # disable the lock (still needs old password)
+awzars --profile work set-password                # require a password for this profile
+awzars --profile work unlock                      # unlock for this terminal session (8 h)
+awzars --profile work unlock --allow-ai           # also let AI agents in this session use it
+awzars --profile work unlock --ttl-hours 24       # up to 24 h
+awzars --profile work unlock --ttl-hours 72 --allow-long-ttl  # up to 720 h
+awzars --profile work unlock --no-expire          # no time limit (see below)
+awzars --profile work lock                        # drop this session's unlock
+awzars --profile work set-password --remove       # remove the lock (asks for the old password)
 ```
 
-The lock fences `login`, `credential-process`, and `list-roles` behind a
-session-scoped checkpoint. Designed to stop AI agents (Claude Code, Cursor,
-etc.) from autonomously invoking AWS commands without an explicit human
-checkpoint. See **Hardening against AI agents** below for the threat model
-and limits.
+- **Password lock.** A locked profile needs an unlock in the current session.
+  `login`, `list-roles` and `credential-process` ask for the password on the
+  controlling terminal (`/dev/tty`) when the process has one, even if its stdin
+  and stderr are pipes, as under the AWS CLI. Without a controlling terminal
+  they fail with exit code 7. No password is asked while an AI-agent marker is
+  present.
+- **AI consent.** When the environment shows an AI agent (`CLAUDECODE`,
+  `AI_AGENT`, or a variable known to the
+  [`is-ai-agent`](https://crates.io/crates/is-ai-agent) crate: Codex, Cursor,
+  Gemini CLI, Copilot and others), even an unlocked profile refuses until you
+  consent. `login`, `list-roles` and `credential-process` ask y/N on each call
+  when stdin and stderr are both terminals (`--session-remember` keeps the
+  answer for the session). The AWS CLI pipes stderr, so under the AWS CLI
+  there is no prompt; run `unlock --allow-ai` first. For a profile without a
+  password, `allow_ai = true` (TUI toggle) consents in every session. A y/N
+  prompt shown in a terminal the agent itself drives can be answered by the
+  agent, so it is not a human checkpoint there.
 
-An unlock is a small token file. It lives in `$XDG_RUNTIME_DIR/awzars/sessions/`
-when that variable is set (cleared at logout where it is a tmpfs), otherwise
-in the user cache directory: `~/Library/Caches/com.awzars.awzars/awzars/sessions/`
-on macOS and `${XDG_CACHE_HOME:-~/.cache}/awzars/awzars/sessions/` on Linux.
-A token counts only:
+An unlock is a token file valid in one scope: `AWZARS_SESSION_ID` if set,
+else the Claude Code conversation (`CLAUDE_CODE_SESSION_ID`), else the terminal
+session. It is bound to the current boot (exit code 11 if the boot cannot be
+identified) and to the current password; changing or removing the password, or
+`delete-profile`, removes the profile's tokens everywhere. Tokens are kept in
+`$XDG_RUNTIME_DIR/awzars/sessions/`, or in the user cache directory when that
+variable is unset (always the case on macOS).
 
-- in the session scope that created it: `AWZARS_SESSION_ID` if set, else the
-  Claude Code conversation (`CLAUDE_CODE_SESSION_ID`), else the terminal
-  session, found by walking up to the nearest ancestor process that owns a
-  terminal (`/proc` on Linux, `proc_pidinfo` on macOS);
-- in the boot it was created in. If the current boot cannot be identified,
-  session unlock is unavailable and gated commands exit with code `11`;
-- while the profile keeps the password lock it was created under. Setting,
-  changing or removing the password, and `delete-profile`, remove the
-  profile's tokens in every session.
-
-Tokens written before 1.0.4 are not honoured; run `unlock` again after
-upgrading. `--no-expire` removes only the time limit: the token still ends at
-reboot, a terminal-session token ends with that terminal session, and tokens
-under `$XDG_RUNTIME_DIR` go at logout.
-
-### Other commands
-
-```
-awzars list-roles         # list available AWS roles (interactive role browser)
-awzars clear-cache        # drop the profile's stored credentials; keeps the remembered browser session (prompts; --yes to skip)
-awzars delete-profile     # drop awzars profile + keyring entries + cookies (does NOT touch ~/.aws/config)
-```
-
-### Global flags
-
-These work on every subcommand:
-
-| Flag | Effect |
-|---|---|
-| `--profile <name>` | Pick an awzars profile (default: `default`) |
-| `-v` / `-vv` / `-vvv` | Tracing verbosity: `info` / `debug` / `trace` |
-| `--quiet` | Suppresses status text, text/table results, and logs below error; overrides `-v` and `RUST_LOG`. JSON output, required prompts, and the requested TUI remain available. |
-| `--config-dir <path>` | Use an absolute configuration directory; takes precedence over `AWZARS_CONFIG_DIR` |
-| `--output text\|json\|table` | Output shape for `login` and `list-roles` |
-
-### Exit codes
-
-For wrappers and shell scripts:
-
-| Code | Meaning |
-|---|---|
-| `0` | Success, or user quit (e.g. `q` in the role selector / TUI) |
-| `1` | Generic IO / serialization failure |
-| `2` | Config error (missing profile, malformed `config.toml`) |
-| `3` | Azure / SAML auth failure, or the requested role is not in the SAML assertion |
-| `4` | Browser or network failure |
-| `5` | AWS STS / keyring / cache failure, or the refresh-lock wait timed out |
-| `6` | TUI / dialog failure |
-| `7` | Profile is password-locked and not unlocked in this session |
-| `8` | AI agent context detected without consent |
-| `9` | Password verification failed |
-| `10` | Lock operation needed a TTY but stdin isn't one |
-| `11` | Session unlock unavailable: the current boot session cannot be identified |
-
-## Remote Chrome
-
-For CI, headless servers, or when you want Chrome on a different machine than
-awzars, set `CHROME_REMOTE_URL` to a Chrome DevTools Protocol WebSocket URL.
-`wss://` is required by default; `ws://` needs `--allow-insecure-remote-chrome`
-and prints a warning.
-
-> **Current limitation:** the WebSocket client in this build has no TLS
-> support, so a `wss://` URL passes the check above but the connection fails.
-> Remote Chrome works only over `ws://` with `--allow-insecure-remote-chrome`
-> (for `credential-process`, the flag or the profile's
-> `allow_insecure_remote_chrome = true`). The sign-in traffic is then
-> unencrypted, so keep the connection on loopback, for example through an
-> SSH tunnel. `list-roles` has no such flag and cannot use a remote Chrome.
-
-```bash
-# On the Chrome host
-chromium --remote-debugging-port=9222
-
-# On the awzars host: tunnel the port, then read the webSocketDebuggerUrl
-ssh -N -L 9222:localhost:9222 user@chrome-host &
-curl http://localhost:9222/json/version
-export CHROME_REMOTE_URL="ws://localhost:9222/devtools/browser/<id>"
-awzars login --remember-me --allow-insecure-remote-chrome
-```
-
-After a successful `--remember-me` login via local or remote Chrome, session
-cookies are saved locally (encrypted). Local headed and headless logins reuse
-this store; a remembered login refreshes it, including after expired cookies
-require an interactive sign-in. Subsequent
-`awzars credential-process` calls run against **local** headless Chrome —
-no remote instance needed for refreshes.
-
-See `CLAUDE.md` for full SSH-port-forward variants (Chrome on macOS, awzars on
-Linux, etc.).
-
-## Configuration
-
-`<config-dir>` means the resolved awzars configuration directory:
-
-| Platform | Default configuration directory |
-|---|---|
-| Linux | `$XDG_CONFIG_HOME/awzars` when the variable is an absolute path; otherwise `~/.config/awzars` |
-| macOS | `~/Library/Application Support/com.awzars.awzars` |
-| Windows (not supported yet) | `%APPDATA%\awzars\awzars\config` would apply once Windows is supported |
-
-These paths come from `ProjectDirs::from("com", "awzars", "awzars")`.
-`--config-dir <absolute-path>` takes precedence over `AWZARS_CONFIG_DIR`,
-which takes precedence over the platform default. `~/.awzars` is only used
-if selected explicitly through an override. The AWS configuration file is
-separate: `aws_config_path` overrides `AWS_CONFIG_FILE`, which overrides
-its usual `~/.aws/config` location.
-In both, a leading `~/` is expanded to the home directory, and a relative
-path resolves against the current working directory.
-
-```text
-<config-dir>/                     awzars settings and browser state
-|-- config.toml                   profiles and preferences
-|-- refresh-<profile>.lock        coordinates credential refreshes
-`-- chromium/<profile>/          remembered browser data
-    `-- cookies.enc              encrypted session cookies
-```
-
-`refresh-<profile>.lock` makes concurrent `login` and `credential-process`
-calls for the same profile refresh one at a time, so only one of them opens a
-browser. Calls with valid cached credentials return without waiting for it,
-and `login` prompts (remember-me, role selection) run outside it. A call that
-must wait gives up after 60 seconds with a message saying another login or
-refresh is in progress; set `AWZARS_REFRESH_LOCK_TIMEOUT_SECS` to a positive
-whole number of seconds to change that limit. The lock file is never deleted.
-
-The directory has mode `0o700` and `config.toml` has mode `0o600` on Unix.
-Example `<config-dir>/config.toml`:
-
-```toml
-aws_config_path = "~/.aws/config"   # optional; overrides AWS_CONFIG_FILE for AWS profile editing and orphan checks
-
-[profiles.default.azure]
-tenant_id = "00000000-0000-0000-0000-000000000000"
-app_id_uri = "https://signin.aws.amazon.com/saml"
-
-[profiles.work]
-role_arn = "arn:aws:iam::123456789012:role/MyRole"
-[profiles.work.azure]
-tenant_id = "11111111-1111-1111-1111-111111111111"
-app_id_uri = "https://signin.aws.amazon.com/saml"
-session_duration = 3600
-```
-
-Use the same override on each invocation, including the command saved in
-AWS `credential_process`, when using a custom awzars configuration directory.
-
-## Troubleshooting
-
-**`--headless` fails with "no persistent browser session found".**
-Headless mode reuses cookies from a prior interactive `--remember-me`
-login or from a remote Chrome session. Run `awzars login --remember-me`
-once interactively first, then headless re-auth works for the lifetime
-of the cookies.
-
-**SingletonLock / "another Chrome is using this profile".** If a Chrome
-instance is already holding the persistent user-data-dir, awzars falls
-back to a temp directory and injects the saved cookie store
-(`cookies.enc`) into it. If that fallback also fails, quit the other
-Chrome (or run it under a different `--user-data-dir`) and retry.
-
-**`CHROME_REMOTE_URL` is rejected or does not connect.** A `ws://` URL is
-rejected unless `--allow-insecure-remote-chrome` is passed. A `wss://` URL
-passes that check but cannot connect in the current build (the WebSocket
-client has no TLS support). Use `ws://` with the flag over a loopback or
-SSH-tunnelled connection; see [Remote Chrome](#remote-chrome).
-
-**`credential-process` errors out with "No persistent browser session
-found for profile".** Same root cause as the first item — run
-`awzars login --remember-me` once before wiring the AWS CLI integration,
-so a persistent session exists for silent refreshes.
-
-## Security
-
-- **No SAML on disk.** Assertions live in `Zeroizing<String>` and are dropped
-  before any persistence.
-- **OS keyring at rest.** AWS credentials and the cookie encryption key are
-  stored in Keychain (macOS) or Secret Service (Linux) via `keyring-rs`. A
-  keychain read error (locked keychain, denied access) is reported as an
-  error rather than treated as a missing entry, so existing keys are not
-  regenerated.
-- **Memory zeroing.** Every sensitive type implements `Zeroize` and is wiped
-  on drop. A panic hook restores raw mode / alternate screen / cursor /
-  mouse capture and wipes the cookie-key cache before the default handler
-  runs — necessary because release builds use `panic = "abort"`, which
-  skips Drop impls.
-- **Pinned password-hash parameters.** The optional profile lock uses
-  Argon2id with `m = 64 MiB`, `t = 3`, `p = 4` (well above the crate's
-  defaults). A regression test pins the PHC string prefix so a silent
-  downgrade fails CI.
-- **Lock failure backoff.** Wrong-password attempts hit an on-disk
-  per-(session, profile) counter and sleep `2 / 4 / 8 / 16 / 32 / 60 / 60 s`
-  capped. Counters age out after an hour of quiet so a typo last week
-  doesn't penalize today's first attempt.
-- **Unlock-token binding.** Session unlock tokens are bound to their
-  session scope, to the current boot (`/proc/sys/kernel/random/boot_id` on
-  Linux, `kern.bootsessionuuid` on macOS; without a boot id session unlock
-  is refused), and to a fingerprint of the profile's current lock verifier.
-  Terminal-session tokens also record the session leader's start time
-  (always on Linux, best-effort on macOS), so a recycled session id does not
-  inherit a stale token. A token that fails any check is refused.
-- **TLS 1.2+ via rustls.** No OpenSSL anywhere on the credential path.
-- **Atomic writes with `O_EXCL | O_NOFOLLOW`.** Every persisted secret
-  (`config.toml`, `cookies.enc`, unlock tokens, `~/.aws/config`) goes through
-  `util::atomic_write`, which defeats same-UID symlink-planting.
-- **Size caps on parsed input.** SAML assertions are rejected before decode
-  past 256 KB, `config.toml` reads cap at 1 MiB, and the unlock-token GC
-  reads each candidate file with an 8 KiB limit so a planted
-  multi-gigabyte file in the session dir cannot OOM the GC pass.
-- **Cookie key rotation.** ChaCha20-Poly1305 keys rotate every 30 days, old
-  keys garbage-collected after 90 days. The keystore is one keyring item per
-  profile, so macOS Keychain ACL is granted once and rotation never
-  re-prompts.
-- **CI runs `cargo fmt --check`, `clippy -D warnings`, tests and `cargo deny check`**
-  (RustSec advisories, licences, banned crates) on every PR, and weekly.
-
-Full threat model and accepted residual risks are in
-[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
-
-To report a vulnerability, follow [`SECURITY.md`](SECURITY.md).
+`--no-expire` drops the time limit only. A terminal-session token stops
+applying when that terminal session ends. A token for a Claude Code
+conversation or an `AWZARS_SESSION_ID` scope is not tied to any process, so it
+lasts until reboot, `awzars lock` in that scope, or a password change.
 
 ### Hardening against AI agents in the same shell
 
-awzars's built-in AI-consent gate refuses credential operations when
-`CLAUDECODE` or `AI_AGENT` is set in the environment. This stops *casual*
-leakage (you forgot you'd unlocked, then opened Claude Code in the same
-shell). It does **not** stop an adversarial AI that runs `unset CLAUDECODE`
-before invoking `awzars`.
-
-The load-bearing layer for the adversarial case is the AI tool's own
-permission system. For Claude Code, drop one of these into
-`~/.claude/settings.json`:
+The AI-consent gate stops casual use, for example an agent started in a shell
+you unlocked earlier. It does not stop an agent that runs `unset CLAUDECODE`
+before calling `awzars`, and on a profile without a password,
+`awzars unlock --allow-ai` run with stdin that is not a terminal grants consent
+without asking. Against that, use the agent's own permission system. For
+Claude Code, in `~/.claude/settings.json`:
 
 ```json
 {
   "permissions": {
-    "deny": ["Bash(awzars credential-process *)"]
+    "deny": ["Bash(awzars *)"],
+    "ask": ["Bash(aws *)"]
   }
 }
 ```
 
-Or require explicit human approval on every call:
+Denying only `Bash(awzars credential-process *)` is not enough: an `aws`
+command starts awzars as its own child process, which the rule does not see,
+and `Bash(awzars unlock *)` would stay allowed. Run awzars yourself, for
+example with Claude Code's `!` prefix. If an MCP server uses restricted
+sessions, it calls `read-only --client` itself, outside the agent's Bash tool.
 
-```json
-{
-  "permissions": {
-    "ask": ["Bash(awzars credential-process *)"]
-  }
-}
+The password lock does not hold against a process running as your user. The
+unlock token is a plain JSON file, and the password hash (`lock_verifier`) is
+in `config.toml`, so such a process can write a token or remove the lock
+(`L-8` in `SECURITY_AUDIT.md`). The lock is a checkpoint against mistakes and
+casual use, not a boundary between processes of the same user.
+
+## Restricted read-only sessions
+
+awzars can issue sessions with fewer permissions than the role:
+
+- `login --session-policy FILE` adds your own inline session policy to the
+  SAML exchange and returns credentials for that call only.
+- `read-only --target T --capability C` issues a 15-minute session on an
+  existing downstream role, with a policy built by awzars from fixed
+  capabilities (`s3-list-buckets`, `ec2-describe-instances`,
+  `eks-describe-cluster`) or from a pinned catalog of AWS read operations
+  (`aws-read`, browse it with `read-catalog`).
+- An enrolled local MCP client can obtain those sessions while normal access
+  stays locked (`set-mcp-access`, `enroll-mcp`, `revoke-mcp`).
+
+Session policies do not make Kubernetes access on EKS read-only. Read
+[restricted sessions](docs/restricted-sessions.md) and the
+[catalog contract](docs/aws-read-catalog.md) before relying on any of this.
+
+## Remote Chrome
+
+For a host without a browser, set `CHROME_REMOTE_URL` to the DevTools
+WebSocket URL of a Chrome elsewhere, usually through an SSH tunnel:
+
+```bash
+ssh -N -L 9222:localhost:9222 user@chrome-host &
+export CHROME_REMOTE_URL="ws://localhost:9222/devtools/browser/<id>"   # from /json/version
+awzars --profile work login --remember-me --allow-insecure-remote-chrome
 ```
+
+`wss://` cannot connect in this build. `ws://` needs
+`--allow-insecure-remote-chrome`, or for `credential-process` the profile
+setting `allow_insecure_remote_chrome = true`, which only accepts `localhost`,
+`127.0.0.0/8` and `::1`. `list-roles` cannot use a remote Chrome. After one
+remote login with `--remember-me`, unset `CHROME_REMOTE_URL` and refreshes run
+in local headless Chrome with the saved cookies. Details:
+[docs/remote-chrome.md](docs/remote-chrome.md).
+
+## Configuration
+
+Settings live in `<config-dir>/config.toml` (mode `0600`, directory `0700`):
+
+| Platform | Default `<config-dir>` |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/awzars` when that is an absolute path, otherwise `~/.config/awzars` |
+| macOS | `~/Library/Application Support/com.awzars.awzars` |
+
+`--config-dir <absolute-path>` overrides `AWZARS_CONFIG_DIR`, which overrides
+the default. Use the same override in the `credential_process` line. Every key,
+its default and the commands that set it are in the
+[configuration reference](docs/configuration.md).
+
+## Commands
+
+`configure`, `login`, `credential-process`, `list-roles`, `tui`, `clear-cache`,
+`delete-profile`, the profile lock (`set-password`, `unlock`, `lock`),
+restricted sessions (`read-only`, `read-catalog`, `set-mcp-access`,
+`enroll-mcp`, `revoke-mcp`) and `completions`. Global options are `-p`/`--profile`
+(default `default`), `-v`, `-q`/`--quiet` and `--config-dir`. The
+[command-line reference](docs/cli.md) has the command list, shell completion
+setup and the exit codes.
+
+## Troubleshooting
+
+**The AWS CLI still uses old credentials after switching.** Remove the
+profile's section from `~/.aws/credentials`; static keys there take precedence
+over `credential_process`. `aws configure list --profile work` should show
+`custom-process`.
+
+**"No persistent browser session found for profile".** `credential-process`
+and `login --headless` need a saved session. Run
+`awzars --profile work login --remember-me` once in a terminal.
+
+**"role_arn is not set for profile".** `credential-process` cannot pick a
+role. Run `awzars --profile work login` and pick one, or set it with
+`awzars --profile work configure --role-arn ...`.
+
+**"Cannot load stored AWS credentials: OS keyring access failed" or
+"Secret Service: unlock prompt was dismissed".** The OS keyring is locked,
+typically over SSH or after a reboot. See
+[keyring locked](docs/credential-process.md#os-keyring-locked-ssh-sessions-after-a-reboot)
+and, for GNOME Keyring, [headless keyring unlock](docs/headless-keyring.md).
+
+**"another Chrome instance is using the session data".** Another Chrome holds
+the profile's persistent browser directory. If a saved cookie store exists,
+awzars uses a temporary directory with those cookies instead; otherwise close
+the other Chrome window and retry.
+
+**`CHROME_REMOTE_URL` is rejected or does not connect.** See
+[remote Chrome errors](docs/remote-chrome.md#errors).
+
+## Security
+
+- SAML assertions stay in memory that is wiped on drop and are never written
+  to disk. The SAML response is only taken from a document navigation to the
+  AWS sign-in URL.
+- AWS credentials, the cookie encryption key and the MCP enrollment key are in
+  the OS keyring. A keyring read error is reported, never treated as a missing
+  entry, so existing keys are not regenerated over it.
+- The saved browser session is in `<config-dir>/chromium/<profile>/`. The
+  cookie store `cookies.enc` keeps only Microsoft and AWS sign-in cookies,
+  encrypted with ChaCha20-Poly1305; keys rotate every 30 days and are deleted
+  after 90. The first `--remember-me` sign-in also leaves a persistent Chrome
+  profile in that directory, whose own cookie database is neither encrypted by
+  awzars nor filtered by domain. `awzars delete-profile` removes the directory
+  ([forget a saved session](docs/configuration.md#forget-a-saved-browser-session)).
+- Secrets are zeroized on drop. Release builds abort on panic, so a panic hook
+  restores the terminal and wipes the cookie-key cache first.
+- The password lock uses Argon2id (`m = 64 MiB`, `t = 3`, `p = 4`, pinned by a
+  test), waits 2 s after a wrong password, doubling up to 60 s, and binds
+  unlock tokens to the session scope, the boot and the current password hash.
+- `config.toml`, `cookies.enc`, unlock tokens and `~/.aws/config` are written
+  through a new temporary file (`O_CREAT | O_EXCL`) and renamed into place.
+- SAML assertions over 256 KB are rejected before decoding; `config.toml` and
+  `~/.aws/config` are read up to 1 MiB. TLS goes through rustls; no OpenSSL.
+- CI runs fmt, clippy (`-D warnings`), tests on Linux and macOS, a static musl
+  build, `cargo deny check` and the pre-commit hooks (including Betterleaks) on
+  every push and pull request to `dev` and `main`, and weekly.
+
+To report a vulnerability, follow [`SECURITY.md`](SECURITY.md).
+
+### Security review
+
+[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) records a manual review of the
+credential, cookie, config, browser, SAML, lock and AWS config paths: its
+scope, the current findings (M-2, L-2, L-8, L-9 and L-10) with the reason each
+is accepted, the controls it checked, and its caveats. Chromium runtime
+exploitation and the rustls, ring and aws-lc-rs primitives are out of its
+scope, and macOS Keychain behaviour was not smoke-tested. It does not replace
+a formal audit.
 
 ## Requirements
 
-- macOS on Apple Silicon or Linux (Windows is not supported yet)
-- Chrome, Chromium, or Edge (local) — or a remote Chrome via `CHROME_REMOTE_URL`
-- Azure AD / Entra ID with AWS federation configured
-- AWS IAM Identity Provider for the Azure AD app
+- macOS on Apple Silicon, or Linux
+- Chrome, Chromium or Edge, or a remote Chrome through `CHROME_REMOTE_URL`
+  (set `CHROME=/path/to/binary` if awzars does not find it)
+- An Entra ID Enterprise Application federated with AWS, and the matching IAM
+  identity provider and roles
+- For source builds: Rust 1.94.1 or newer
 
 ## License
 
@@ -718,8 +491,11 @@ MIT. See [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-- [aws-azure-login](https://github.com/aws-azure-login/aws-azure-login) — the
-  Node.js project that pioneered this flow and informed the Rust
+- [aws-azure-login](https://github.com/aws-azure-login/aws-azure-login), the
+  Node.js project that worked out this flow and informed the Rust
   implementation. Thanks to its maintainers for years of edge-case handling
-  that this project benefits from indirectly.
-- [chromiumoxide](https://github.com/mattsse/chromiumoxide), [rustls](https://github.com/rustls/rustls), [ratatui](https://github.com/ratatui-org/ratatui), [keyring-rs](https://github.com/hwchen/keyring-rs) — load-bearing dependencies.
+  that this project benefits from.
+- [chromiumoxide](https://github.com/mattsse/chromiumoxide),
+  [rustls](https://github.com/rustls/rustls),
+  [ratatui](https://github.com/ratatui-org/ratatui) and
+  [keyring-rs](https://github.com/hwchen/keyring-rs), which awzars depends on.

@@ -6,6 +6,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
+Feature release. It adds restricted read-only sessions (`read-only`, `aws-read`, `read-catalog`) with local MCP client grants, session policies for `login`, persistent AI consent, wider AI-agent detection, TUI profile search and shell completions, replaces `chrono` with `jiff`, and includes the remaining bug fixes from the development branch. The README is rewritten and the reference material moved into guides under `docs/`.
+
+### Upgrade notes
+- The profile setting `allow_insecure_remote_chrome = true` now allows `ws://` only to loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). For a `ws://` URL to another host, pass `--allow-insecure-remote-chrome` or use `wss://`.
+- `credential-process` writes `Expiration` with a `Z` suffix instead of `+00:00`. Both are RFC 3339 UTC times; check any script that compares the string literally.
+- Building from source needs Rust 1.94.1 or later.
+- If you go back to 1.0.6, any `config.toml` save it makes drops the settings it does not know, such as `read_only` targets, MCP grants and `allow_ai`. Keep a copy of `config.toml` before downgrading.
+- If you used a development build of the restricted-session features: enroll MCP clients again (grants from earlier builds use an older binding and are refused), list the allowed operations of each `aws-read` target in `aws_read_operations`, and expect session names of the form `awzars-read-only.<target>[.<client>]` in CloudTrail.
+
+### Added
+
+- `read-only --target NAME --capability NAME` issues fresh 15-minute sessions on an existing final role, using configured targets and typed, reviewed S3 bucket-listing, EC2 instance-description or EKS cluster-description policies with explicit denials. Source credentials stay internal and final sessions are not cached as normal credentials. It refuses to print keys to a terminal unless `--show-secrets` is given, disables core dumps, and names sessions `awzars-read-only.<target>[.<client>]` for CloudTrail attribution.
+- `enroll-mcp` and `revoke-mcp` manage local client grants from an operator terminal. `read-only --client NAME` authenticates an enrolled secret on stdin to issue approved sessions while normal access stays locked. Grants are bound to source identity, lock and target settings, and to their own client name, capabilities and secret verifier, by an HMAC whose key stays in the OS keychain and records the config file it was created for, so a grant cannot be written, copied or widened in `config.toml` by hand. A grant whose stored verifier is malformed or uses out-of-bounds Argon2 parameters refuses only that client instead of failing the whole config load; other bounded parameters are accepted (#162). `revoke-mcp` fails when no grant matches the name. Invalid authentication fails with exit 12. The README documents the separate MCP contract, same-account deployment tradeoff and Kubernetes session-policy limitation.
+- `aws-read` issues operation-scoped sessions from a pinned AWS authorization catalog, covering 7,774 approved operations across 400 SDK service interfaces. Each target lists the operations it allows in `aws_read_operations`, and `aws_read_resources` can limit sessions to resource ARNs in the target's account. `read-catalog` provides credential-free discovery. Unknown operations, writes and known credential-, secret- or data-returning and stateful reads are excluded by a reviewed best-effort filter; optional permissions such as `logs:Unmask` are never granted, and API Gateway key paths are denied. S3 object reads support tightly conditioned, S3-mediated KMS decryption. The catalog is stored one entry per line, its SHA-256 is pinned in a test, and CI checks it against the generator's rules.
+- Keyring registration handoff: `enroll-mcp --secret-stdout` sends a secret only to a pipe or socket on stdout after saving its grant; terminals and redirected files are refused. `set-mcp-access --enabled true|false` controls the default-off `mcp_readonly_accessible` profile flag, including legacy enrollments. Restricted credential delivery rechecks current authorization after issuance, bounds output, suppresses sensitive diagnostics/tracing and disables subprocess core dumps. The separate MCP owns keyring storage with no secret-file or session-cache fallback.
+- `login --session-policy FILE` requests a fresh SAML session with an inline policy while keeping the password and AI gates. Its credentials are returned only for that invocation and never reuse or replace the profile's credential cache. Includes example policies and a headless Fish verification script comparing S3 bucket listing under an allow policy and a deny-all policy, without write requests. The verifier can also apply the policies to an existing downstream role through `AssumeRole`.
+- An EKS verification example compares AWS `DescribeCluster` enforcement with Kubernetes authentication and permission reviews under restricted sessions, including pod listing and log access for incident observation. It uses direct API reviews for compatibility with older clients without `kubectl auth whoami`, reports remaining Kubernetes write permissions without performing workload writes, and includes offline regression tests.
+- `awzars completions <shell>` prints a completion script for bash, zsh, fish or PowerShell. The README shows how to install it for each shell (#120).
+- The AI-consent gate also recognises Codex, Cursor, Gemini CLI, Copilot and other coding agents, from the environment variables listed by the [`is-ai-agent`](https://crates.io/crates/is-ai-agent) crate (pinned at 0.10.0). Only the environment is read, and refusals name the variable, never its value. A profile with its own `lock_ai_markers` list still checks only that list.
+- The profile setting `allow_ai` (a TUI toggle) gives persistent AI consent across terminal sessions to profiles without a password lock, and is ignored while one is set. The TUI will not switch it on while it runs under an AI agent. It is turned off when a password lock is set or removed, when the TUI clones the profile, and when `configure` or the TUI changes its tenant, app or role. `login --azure-tenant`, `--azure-app` or `--role-arn` asks for consent again instead of using it.
+- The TUI config manager can search profiles: `/` filters the current tab's list to names containing the typed text, case-insensitively. `Enter` keeps the filter while you edit, delete, clone or link from the filtered list, and `Esc` clears it. The list title shows the filter and how many profiles match.
+
+### Changed
+- The README is reorganized as a shorter landing page, and the detailed guides moved to `docs/`: `configuration.md` (every `config.toml` setting), `credential-process.md` (AWS CLI integration), `migrating-from-aws-azure-login.md`, `remote-chrome.md`, `restricted-sessions.md` (session policies, `read-only`, MCP clients and the EKS verification), `cli.md` (commands, shell completion, exit codes) and `comparison.md` (aws-azure-login, az2aws, saml2aws and Leapp, with sources). The README's Origin and security review sections are rewritten; the security review describes what `SECURITY_AUDIT.md` covers.
+- `Cargo.toml` declares `rust-version = "1.94.1"`, the lowest toolchain that builds the locked dependency set (#165).
+- The AWS read catalog is split: the binary embeds only `catalog.json` (approved operations, services and metadata, 1.5 MB instead of 2.6 MB), and the exclusions with their reasons live in `catalog-excluded.json` for review. The generator's `--output`, `--refilter` and `--check` handle both files (#166).
+- `config.toml` no longer gets `mcp_readonly_accessible = false` written into every profile (#167).
+- `config.toml` no longer gets `allow_ai = false` written into every profile. A stored `allow_ai = false` still loads and is dropped on the next save.
+- The pre-commit hooks, including Betterleaks, also run in CI on pushes to `dev` and `main`, checking the pushed range; before, only pull requests were checked. CI also runs the Python tests and the catalog `--check`.
+- The release workflow runs `cargo deny check` before building, and `cargo deny` fails on yanked crates instead of warning. CI and release install a pinned Rust toolchain (1.99.1) instead of the latest stable. The `pre-commit-hooks` revision is pinned by commit SHA.
+- Lockfile refresh: `aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0, `arc-swap` 1.9.5, `openssl` 0.10.83, `quinn-proto` 0.11.19, `quinn-udp` 0.5.16, `rustix` 1.1.6, `anyhow` 1.0.105, `event-listener` 5.4.2.
+- The profile setting `allow_insecure_remote_chrome = true` now permits `ws://` only to loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), as used by SSH tunnels. The `--allow-insecure-remote-chrome` flag still permits any host, with its warning.
+- Secret scanning in the pre-commit hooks, and so in CI, uses [Betterleaks](https://github.com/betterleaks/betterleaks) 2.0.3 instead of gitleaks 8.30.1. Betterleaks is the successor to gitleaks, by the same author.
+- `ratatui` is now 0.30 and `crossterm` 0.29. They are updated together so the build has only one `crossterm` version, the one `ratatui` draws with. `ratatui` 0.30 no longer uses `paste`, so `deny.toml` drops its ignore for RUSTSEC-2024-0436 (#81).
+- `getrandom` is now 0.4, the version `tempfile` and `uuid` already use. The cookie key and nonce come from `getrandom::fill`, its new name for the same call (#82).
+- Dates and times use `jiff` 1 instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543), so `deny.toml` no longer ignores that advisory. `credential-process` writes `Expiration` with a `Z` suffix instead of `+00:00`. Both are RFC 3339 UTC times, and expirations saved by earlier versions still load.
+
+### Fixed
+- TUI forms no longer type a letter for Ctrl or Alt chords while a field is being edited. Ctrl+S now saves and Ctrl+D clears the field while editing, as the help says; before, they typed "s" and "d".
+- In TUI autocomplete (region, credential process, source profile), letters always type and `↑`/`↓` move the highlighted suggestion; before, `j`, `k` and `Tab` moved it. `Tab` now accepts the highlighted suggestion, as the hint says, and `Enter` keeps the text as typed instead of replacing it with the first suggestion.
+- Opening the Source Profile field in the TUI no longer clears it, so pressing Enter twice no longer replaced it with the first profile in the list. The field keeps its value and lists every profile with the current one highlighted.
+- TUI form fields draw the text cursor where `←`/`→`/`Home`/`End` put it, instead of always at the end of the value.
+- Choosing save at the TUI's "Unsaved changes" prompt when the form doesn't validate now returns to the form with the error shown, instead of leaving the prompt stuck on screen.
+- `Esc` in the TUI's profile lists no longer quits, so pressing it once more after leaving a form keeps the TUI open; the status line says to press `q`. `q` and `Ctrl+C` still quit.
+- `enroll-mcp --secret-file` refuses a directory that is a symlink or writable by group or others. The config update lock refuses anything but a regular file, never follows a symlink and is tightened to 0600; the TUI profile save takes it too (#164).
+- `~/.aws/config` is read only up to 1 MiB, like `config.toml`. A larger file shows no AWS profiles and a save refuses instead of rewriting it.
+- A decrypt that misses the cookie keystore cache reads the keychain in turn with encrypt, and a cached keystore without the needed key is refreshed (#158).
+- The cookie store JSON is serialized into a buffer allocated once at its final size, so no copy of the cookie values is left in a freed allocation (#159).
+- The warning after the OS keyring refuses to save issued credentials names the keyring error, for example "User interaction is not allowed" (#160).
+- `configure` re-reads `config.toml` under the config update lock right before saving and changes only its own fields, so changes made while its prompts were open are kept.
+- `set-password`, `delete-profile` (CLI and TUI) and the `remember_me` and picked-role saves in `login` also write `config.toml` under the config update lock, re-reading it first and changing only their own fields. `set-password` re-reads after its prompts and refuses, changing nothing, if the profile's password lock was changed by something else while they were open. `delete-profile` holds the lock for the whole deletion, so a busy lock refuses before anything is removed.
+- An MCP grant whose stored `binding` is malformed (not 64 hex digits) refuses only that client instead of failing the whole config load, as a malformed secret verifier already does. The value is kept unchanged on save; revoke and enroll the client again.
+- `enroll-mcp` explains an unusable MCP enrollment key in the OS keychain instead of failing with the generic authentication error: an unreadable item, or one with a format version this awzars cannot use (pointing to the newer awzars that created it first). Every such message, including the one for a key from another config file, says that `awzars delete-profile` resets the key and also deletes the profile, its saved credentials and browser session, and every MCP grant. `read-only --client` still gives only the generic error.
+- SIGHUP and SIGQUIT are handled like SIGINT and SIGTERM during browser and terminal cleanup, so a terminal hangup still closes Chrome and removes its temporary profile. `login` and `list-roles` stop before the STS exchange when a signal arrived during browser shutdown.
+- SAML capture accepts the SAMLResponse only from a document navigation to the AWS sign-in URL, not from script-issued requests.
+- The password prompt allocates its buffer once at the maximum accepted length, so a long password is never left in a freed, unwiped allocation.
+- Interrupted local sign-ins close Chrome and remove its temporary profile on SIGINT/SIGTERM, clearing temporary-session cookies before shutdown. Remote Chrome remains open (#114).
+- Password entry through `/dev/tty` restores terminal echo on interruption and keeps its input in memory buffers that are wiped on drop. Waiting for input also works on macOS terminals, and restoring echo does not wait for pending terminal output to drain (#101).
+- Cookie encryption keys and serialized/decrypted cookie JSON stay in buffers that are wiped on drop (#103).
+- A delayed cookie read no longer replaces a newer cached keystore after concurrent key rotation (#153).
+- macOS keychain deletion is verified by reading the item back, so a silently failed platform deletion is reported (#154).
+- Successful sign-in still returns its credentials when the keychain refuses to save them, with a warning that later processes may need to sign in again (#93).
+- Configuration saves preserve unknown settings at the top level, in profiles and in Azure settings, including edits through `configure` and the TUI (#99).
+- Local headless `credential-process` refresh with `remember_me = false` is rejected before Chrome starts when no saved cookie store exists, explaining how to enable a saved session or a visible browser (#98). With a cookie store (`cookies.enc`) it still works: the cookies are injected into a temporary profile and are not saved again (#157).
+- A cancelled non-SAML browser request no longer aborts capture of the sign-in assertion (#110).
+- AWS CLI credential-process errors identify OS keyring access failures, explain that credential expiration could not be checked, and point to unlocking the keyring after a reboot before retrying the original command.
+- Headless login skips the local browser-session warning when remote Chrome or saved cookies provide the session. Remote Chrome documentation includes the macOS launch command and separate permissions needed by AWS CLI refreshes.
+- With `CHROME_REMOTE_URL` set, `login` and `credential-process` close only the tab they opened and disconnect, instead of quitting the remote Chrome (#109).
+- With `remember_me` set and a saved cookie store, `list-roles` starts Chrome with a temporary profile and the saved cookies, as `login` does, instead of the persistent profile that another Chrome window may be holding (#141).
+
 ## [1.0.6] - 2026-12-20
 
 Patch release for the 1.0.x line. It carries the bug fixes from the development branch that apply to 1.0.5, plus dependency updates for RustSec advisories.
@@ -147,7 +219,8 @@ Patch release for the 1.0.x line. It carries the bug fixes from the development 
 - STS `AssumeRoleWithSAML` uses the profile region (#4).
 - Chrome detection on macOS with a broken Homebrew Cask install.
 
-[Unreleased]: https://github.com/moyataka/awzars/compare/v1.0.6...dev
+[Unreleased]: https://github.com/moyataka/awzars/compare/v1.1.0...dev
+[1.1.0]: https://github.com/moyataka/awzars/compare/v1.0.6...v1.1.0
 [1.0.6]: https://github.com/moyataka/awzars/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/moyataka/awzars/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/moyataka/awzars/compare/v1.0.2...v1.0.4
