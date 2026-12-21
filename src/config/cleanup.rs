@@ -30,7 +30,13 @@ pub struct ProfileDeletionReport {
 /// be removed, the profile is kept and the error says so, so running the
 /// delete again retries. Chromium dir, cache and token failures after that
 /// are recorded as warnings.
+///
+/// The whole deletion runs under the config update lock, so a concurrent
+/// `revoke-mcp`, `configure`, login preference or TUI save cannot be lost
+/// when the entry is removed, and a busy lock refuses before anything is
+/// deleted.
 pub fn delete_awzars_profile(name: &str) -> Result<ProfileDeletionReport> {
+    let _update_guard = crate::cli::commands::mcp_client::management_update_guard()?;
     super::Config::load()?.get_profile(name)?;
 
     // Full keyring wipe (includes `cookie_key`), unlike the edit-time
