@@ -17,30 +17,35 @@ system's keyring, separate from the profile lock managed by `awzars unlock`.
 Waiting for authentication...
 WARN awzars::cli::commands::login: Failed to save cookies for local re-auth:
   Keyring error: ... Secret Service: unlock prompt was dismissed
-Error: Keyring error: Failed to store credentials:
-  ... Secret Service: unlock prompt was dismissed
+WARN awzars::cli::commands::login: Sign-in succeeded, but the OS keyring could
+  not save the credentials. Returning them for this request; the next process
+  may need to sign in again. Cause: Keyring error: Failed to store AWS
+  credentials in the OS keyring. ... Secret Service: unlock prompt was dismissed
 ```
 
 ## What actually happened
 
-The Azure SAML auth **succeeded** — browser flow ran, STS returned credentials.
-It died on the *last* step: persisting to the OS keyring.
+The Azure SAML auth **succeeded**: the browser flow ran and STS returned
+credentials. Only the last step, saving them to the OS keyring, failed.
 
 - `persist_credentials` (`src/cli/commands/login.rs`) writes the in-memory
-  cache (fine) then the keyring.
-- The keyring write returns `Err`, which propagates with `?` out of `login`'s
-  `execute` **before** the credentials are printed (`output_credentials` runs
-  after persisting). `credential-process` behaves the same way: its
-  `refresh_credentials` persists before anything is written to stdout.
-- The in-memory cache dies with the process, so **the freshly-minted (MFA'd)
-  credentials are discarded** — nothing survives.
+  cache, then the keyring. Since #93 a keyring write failure is a warning, not
+  an error: `login` still prints the credentials, and `credential-process`
+  still returns them to the AWS CLI for that one call.
+- The in-memory cache dies with the process, so nothing is kept for the next
+  command. The session cookies were not saved either (first warning above), so
+  a later headless refresh has no saved session to use.
+- The next AWS command's `credential_process` call cannot read the locked
+  keyring. That read error is reported, not treated as "no credentials", so it
+  fails with `Cannot load stored AWS credentials: OS keyring access failed`
+  instead of signing in again.
 
 ```text
 awzars login -- browser sign-in --> AWS STS -- credentials --> OS keyring
+                                        |                      |
+                          printed for this call       locked: save fails
                                                                |
-                                                     locked: save fails
-                                                               |
-aws command -- credential_process --> no saved credentials --> re-auth
+aws command -- credential_process --> keyring read fails --> error (exit 5)
 ```
 
 ### A second error about `CHROME_REMOTE_URL`
@@ -162,9 +167,8 @@ dependency for the credential path entirely; existing keyring users unaffected.
 `--remember-me` headless re-auth would need the same fallback there.) Same
 security posture as option 2.
 
-Worth pairing with: make keyring-store failure in the `login` path **non-fatal**
-— print the credentials and `warn!` with an actionable message instead of
-discarding them with a raw `?`.
+A keyring save failure is already non-fatal (#93): the credentials are printed
+with a warning instead of being discarded.
 
 ## Keyring password vs. desktop UI — the rules
 

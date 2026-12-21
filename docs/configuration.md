@@ -42,7 +42,7 @@ credential_process = /usr/local/bin/awzars --config-dir /home/me/awzars-config c
 <config-dir>/                    mode 0700
 |-- config.toml                  settings, mode 0600
 |-- refresh-<profile>.lock       serializes credential refreshes per profile
-|-- mcp-management.lock          serializes config updates (configure, TUI saves, MCP commands)
+|-- mcp-management.lock          held by every config.toml update
 `-- chromium/<profile>/          remembered browser data, mode 0700
     `-- cookies.enc              encrypted session cookies, mode 0600
 ```
@@ -53,6 +53,18 @@ credential_process = /usr/local/bin/awzars --config-dir /home/me/awzars-config c
 - Writes go to a new temporary file in the same directory, which is synced and
   then renamed over `config.toml`. A crash during a save leaves the previous
   file in place.
+- Every command that changes `config.toml` holds `mcp-management.lock` while
+  it saves: `configure`, `login` (when it saves `remember_me` or a picked
+  role), `set-password`, `delete-profile`, the TUI and the MCP commands.
+  `configure`, `login`, `set-password` and `delete-profile` re-read the file
+  under the lock and change only their own fields, so edits made by another
+  awzars process meanwhile are kept. `set-password` refuses, changing nothing,
+  if the profile's password lock changed while its prompts were open.
+  `delete-profile` holds the lock for the whole deletion. The lock is not
+  waited for: if another update holds it, the command fails with "Another
+  awzars config update is in progress; retry" (exit code 2) and leaves
+  `config.toml` unchanged. `login` only warns when it cannot save a picked
+  role.
 - `config.toml` larger than 1 MiB is rejected as a configuration error.
 - A file that does not parse makes every command that loads it exit with code 2.
 - AWS credentials, the cookie encryption key and the MCP enrollment key are
@@ -79,7 +91,6 @@ aws_config_path = "~/.aws/config"
 role_arn = "arn:aws:iam::123456789012:role/Developer"
 region = "eu-west-1"
 remember_me = true
-allow_ai = false
 
 [profiles.work.azure]
 tenant_id = "00000000-0000-0000-0000-000000000000"
@@ -108,7 +119,9 @@ larger than 1 MiB is not loaded, and the TUI refuses to save over it.
 ## Profile settings
 
 A profile name may contain only letters, digits, `_` and `-`. Unset optional
-keys are left out of the file; `allow_ai` is always written.
+keys are left out of the file, and so are `allow_ai` and
+`mcp_readonly_accessible` while they are `false`. A stored `false` still loads
+and is dropped on the next save.
 
 | Key | Type | Default | Set by | Purpose |
 |---|---|---|---|---|
@@ -119,7 +132,7 @@ keys are left out of the file; `allow_ai` is always written.
 | `headless` | bool | unset (`true` for `credential-process`) | TUI | Used by `credential-process` only. `false` makes refreshes open a visible browser. |
 | `no_sandbox` | bool | unset (`false`) | TUI | Start Chrome with its sandbox disabled. Needed when running as root. `login --no-sandbox` and `credential-process --no-sandbox` also turn it on. |
 | `allow_insecure_remote_chrome` | bool | unset (`false`) | TUI | Used by `credential-process` only: accept a `ws://` `CHROME_REMOTE_URL` to a loopback host. See [Remote Chrome](remote-chrome.md). |
-| `allow_ai` | bool | `false` | TUI | Persistent AI-agent consent for a profile without a password lock. See [allow_ai](#allow_ai). |
+| `allow_ai` | bool | `false` | TUI | Persistent AI-agent consent for a profile without a password lock. Left out of the file while `false`. See [allow_ai](#allow_ai). |
 | `lock_verifier` | string | unset | `set-password` | Argon2id hash of the profile password. Present means the profile is password-locked. Do not edit by hand. |
 | `lock_ttl_hours` | integer | unset (8) | hand edit | Default lifetime of an unlock token for this profile. Values above 720 are clamped to 720. `unlock --ttl-hours` overrides it. |
 | `lock_ai_markers` | list of strings | unset | hand edit | Environment variable names that mark an AI agent. Replaces the built-in detection. `[]` turns AI detection off for this profile. |
@@ -212,8 +225,10 @@ holds `target`, `capabilities`, `secret_verifier` and `binding`. The binding is
 an HMAC over the grant and the profile's source, lock and target settings,
 keyed by a per-profile item in the OS keyring. Do not edit or copy these
 entries by hand: a changed or copied grant fails authentication (exit code 12).
-Changing a bound setting, such as the target's role or the profile's password,
-also invalidates the grant; enroll the client again.
+A grant whose `binding` or `secret_verifier` is malformed still loads, so the
+rest of the file keeps working, but that client is always refused; revoke it
+and enroll it again. Changing a bound setting, such as the target's role or the
+profile's password, also invalidates the grant.
 
 ## Environment variables
 

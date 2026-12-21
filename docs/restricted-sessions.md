@@ -275,6 +275,13 @@ incomplete: revoke and register again. There is no secret export, no automatic
 replacement and no secret-file fallback. The older `--secret-file` option is
 still available and cannot be combined with `--secret-stdout`.
 
+Grants are signed with a per-profile enrollment key kept in the OS keychain.
+If that key cannot be used (the item is unreadable, was written by a newer
+awzars, or belongs to another config file), `enroll-mcp` says which and what
+to do. `awzars delete-profile` resets the key, but it also deletes the profile,
+its saved credentials and browser session, and every MCP grant.
+`read-only --client` only reports the generic authentication failure.
+
 ```text
 Human setup -> awzars: save grant -> private secret -> MCP keyring
 Each read   -> MCP: fetch secret -> awzars: check flag + grant
@@ -313,7 +320,9 @@ Use the same `--config-dir` for every command if you use a custom directory.
 Disabling the flag keeps grants, and re-enabling it can restore the ones still
 valid. Revocation removes the grant; the MCP server removes its keyring entry
 when it deregisters. A registration stays valid until it is revoked or a bound
-source, password or target setting changes. `awzars lock` affects only normal
+source, password or target setting changes. A grant that was edited by hand
+into a malformed state still loads, but that client is refused until it is
+revoked and enrolled again. `awzars lock` affects only normal
 access. Changes seen at the final authorization check stop delivery, but AWS
 sessions already issued keep their 15-minute expiry.
 
