@@ -18,16 +18,10 @@ pub async fn execute(args: &Args) -> Result<()> {
     let config = Config::load()?;
     let profile = config.get_profile(&args.profile)?;
     if let Some(client) = client {
-        if std::io::stdout().is_terminal() {
-            return Err(AwzarsError::Config(
-                "MCP credentials require captured stdout, never a terminal".into(),
-            ));
-        }
-        if std::io::stdin().is_terminal() {
-            return Err(AwzarsError::Config(
-                "Send the MCP secret through a private stdin pipe, then close the pipe".into(),
-            ));
-        }
+        refuse_mcp_terminals(
+            std::io::stdout().is_terminal(),
+            std::io::stdin().is_terminal(),
+        )?;
         let secret = crate::auth::mcp::McpSecret::from_reader(std::io::stdin().lock())?;
         let request = profile.authenticate_mcp_operation(
             &args.profile,
@@ -65,6 +59,23 @@ pub async fn execute(args: &Args) -> Result<()> {
     drop(refresh_guard);
     let credentials = issue_credentials(&request, source_credentials).await?;
     credentials.write_json()
+}
+
+/// An MCP client gets its credentials on captured stdout and sends its
+/// secret on a private stdin pipe; a terminal on either side is refused
+/// before the secret is read.
+fn refuse_mcp_terminals(stdout_is_terminal: bool, stdin_is_terminal: bool) -> Result<()> {
+    if stdout_is_terminal {
+        return Err(AwzarsError::Config(
+            "MCP credentials require captured stdout, never a terminal".into(),
+        ));
+    }
+    if stdin_is_terminal {
+        return Err(AwzarsError::Config(
+            "Send the MCP secret through a private stdin pipe, then close the pipe".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Unlike `login`, this output has no masked form: the JSON is the product.
@@ -108,6 +119,25 @@ mod tests {
         ));
         assert!(refuse_terminal_secrets(true, true).is_ok());
         assert!(refuse_terminal_secrets(false, false).is_ok());
+    }
+
+    fn config_message(result: Result<()>) -> String {
+        match result {
+            Err(AwzarsError::Config(message)) => message,
+            other => panic!("expected a Config error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_reads_refuse_a_terminal_on_stdout_or_stdin() {
+        let stdout = config_message(refuse_mcp_terminals(true, false));
+        assert!(stdout.contains("captured stdout"), "{stdout}");
+        let stdin = config_message(refuse_mcp_terminals(false, true));
+        assert!(stdin.contains("private stdin pipe"), "{stdin}");
+        // A terminal on both sides reports stdout, the side that would
+        // print the credentials.
+        assert_eq!(config_message(refuse_mcp_terminals(true, true)), stdout);
+        assert!(refuse_mcp_terminals(false, false).is_ok());
     }
 
     #[test]
