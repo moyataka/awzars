@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The TUI config manager can search profiles: `/` filters the current tab's list to names containing the typed text, case-insensitively. `Enter` keeps the filter while you edit, delete, clone or link from the filtered list, and `Esc` clears it. The list title shows the filter and how many profiles match.
 
 ### Changed
+- The README is reorganized as a shorter landing page, and the detailed guides moved to `docs/`: `configuration.md` (every `config.toml` setting), `credential-process.md` (AWS CLI integration), `migrating-from-aws-azure-login.md`, `remote-chrome.md` and `restricted-sessions.md` (session policies, `read-only`, MCP clients and the EKS verification).
 - `Cargo.toml` declares `rust-version = "1.94.1"`, the lowest toolchain that builds the locked dependency set (#165).
 - The AWS read catalog is split: the binary embeds only `catalog.json` (approved operations, services and metadata, 1.5 MB instead of 2.6 MB), and the exclusions with their reasons live in `catalog-excluded.json` for review. The generator's `--output`, `--refilter` and `--check` handle both files (#166).
 - `config.toml` no longer gets `mcp_readonly_accessible = false` written into every profile (#167).

@@ -70,7 +70,7 @@ option 1 below and repeat the login so its credentials can be saved.
 `CHROME_REMOTE_URL` is set, awzars connects to the running browser; Chrome's
 own launch command determines whether it has a visible window.
 
-See [Chrome on macOS, awzars on Linux](../CLAUDE.md#option-1-chrome-on-macos-awzars-on-linux)
+See [Remote Chrome](remote-chrome.md#set-up-a-tunnelled-remote-chrome)
 for the full macOS launch command and SSH tunnel setup.
 
 A custom `--user-data-dir` gives remote Chrome a separate session. A path
