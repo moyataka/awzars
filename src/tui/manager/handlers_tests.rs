@@ -1271,3 +1271,75 @@ fn ctrl_s_while_an_awzars_field_is_edited_saves_the_form() {
         Some("eu-west-2")
     );
 }
+
+#[test]
+fn autocomplete_letters_type_arrows_move_and_tab_accepts() {
+    use crate::tui::form::{AWS_IDX_CRED_PROC, AWS_IDX_REGION};
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    edit_aws_field(&mut manager, "dev", AWS_IDX_CRED_PROC);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "awzars credential-process --profile ");
+    let form = manager.aws_form.as_ref().unwrap();
+    assert!(form.has_suggestions());
+    // j and k type while suggestions are shown.
+    type_text(&mut manager, "jk");
+    assert_eq!(
+        aws_field(&manager, AWS_IDX_CRED_PROC),
+        "awzars credential-process --profile jk"
+    );
+    press(&mut manager, KeyCode::Backspace).unwrap();
+    press(&mut manager, KeyCode::Backspace).unwrap();
+    assert!(manager.aws_form.as_ref().unwrap().has_suggestions());
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Up).unwrap();
+    // Tab accepts the highlighted (second) suggestion and ends the edit.
+    press(&mut manager, KeyCode::Tab).unwrap();
+    let form = manager.aws_form.as_ref().unwrap();
+    assert!(!form.is_editing());
+    assert_eq!(
+        form.fields[AWS_IDX_CRED_PROC].value,
+        "awzars credential-process --profile beta-prod"
+    );
+
+    // Enter keeps what was typed even while suggestions are shown.
+    edit_aws_field(&mut manager, "dev", AWS_IDX_REGION);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    ctrl(&mut manager, 'u').unwrap();
+    type_text(&mut manager, "eu-");
+    assert!(manager.aws_form.as_ref().unwrap().has_region_suggestions());
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert!(!manager.aws_form.as_ref().unwrap().is_editing());
+    assert_eq!(aws_field(&manager, AWS_IDX_REGION), "eu-");
+
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    let second = manager.aws_form.as_ref().unwrap().region_suggestions[1];
+    press(&mut manager, KeyCode::Tab).unwrap();
+    assert_eq!(aws_field(&manager, AWS_IDX_REGION), second);
+}
+
+#[test]
+fn awzars_region_autocomplete_types_letters_and_tab_accepts() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    manager.form.as_mut().unwrap().focused = 5; // Region
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "ap-");
+    assert!(manager.form.as_ref().unwrap().has_region_suggestions());
+    type_text(&mut manager, "k");
+    assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "ap-k");
+    press(&mut manager, KeyCode::Backspace).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    let second = manager.form.as_ref().unwrap().region_suggestions[1];
+    press(&mut manager, KeyCode::Tab).unwrap();
+    let form = manager.form.as_ref().unwrap();
+    assert!(!form.is_editing());
+    assert_eq!(form.fields[5].value, second);
+
+    press(&mut manager, KeyCode::Enter).unwrap();
+    ctrl(&mut manager, 'u').unwrap();
+    type_text(&mut manager, "us-");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "us-");
+}

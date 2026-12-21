@@ -782,18 +782,20 @@ impl ConfigManager {
             // Check if we should intercept for region autocomplete
             if form.has_region_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_region_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_region_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_region_suggestion(1);
                         return Ok(());
                     }
@@ -913,18 +915,20 @@ impl ConfigManager {
             // Check if we should intercept for credential_process autocomplete
             if form.has_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_suggestion(1);
                         return Ok(());
                     }
@@ -935,18 +939,20 @@ impl ConfigManager {
             // Check if we should intercept for source_profile autocomplete
             if form.has_source_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_source_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_source_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_source_suggestion(1);
                         return Ok(());
                     }
@@ -957,18 +963,20 @@ impl ConfigManager {
             // Check if we should intercept for region autocomplete
             if form.has_region_suggestions() {
                 match (mods, code) {
-                    (_, KeyCode::Enter) => {
+                    // Tab takes the highlighted suggestion and ↑/↓ move it.
+                    // Enter keeps the text as typed and letters always type.
+                    (_, KeyCode::Tab) => {
                         form.accept_region_suggestion();
                         if let Some(field) = form.editing_field_mut() {
                             field.finish_edit();
                         }
                         return Ok(());
                     }
-                    (_, KeyCode::Tab) | (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                    (_, KeyCode::Up) => {
                         form.move_region_suggestion(-1);
                         return Ok(());
                     }
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                    (_, KeyCode::Down) => {
                         form.move_region_suggestion(1);
                         return Ok(());
                     }
