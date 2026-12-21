@@ -66,17 +66,21 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_ttl_hours: Option<u64>,
 
-    /// Override the built-in AI marker list (`CLAUDECODE`, `AI_AGENT`).
-    /// `Some(vec![])` disables AI detection for this profile.
+    /// Replace the built-in AI detection (`CLAUDECODE`, `AI_AGENT` and the
+    /// `is-ai-agent` detector) with this marker list. `Some(vec![])`
+    /// disables AI detection for this profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_ai_markers: Option<Vec<String>>,
 
     /// Persistent AI consent across sessions; does not bypass password locks.
+    /// Cleared when a password lock is set or removed, when the profile is
+    /// cloned, and when an edit changes its tenant, app or role.
     #[serde(default)]
     pub allow_ai: bool,
 
     /// Explicit operator opt-in; independent of the normal profile lock.
-    #[serde(default)]
+    /// Omitted from config.toml while false; a stored `false` still loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mcp_readonly_accessible: bool,
 
     /// Explicit targets and capabilities available to the approved read-only command.
@@ -291,6 +295,28 @@ mod tests {
             ))
             .is_err());
         }
+    }
+
+    #[test]
+    fn mcp_access_is_omitted_from_saved_profiles_unless_enabled() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        let mut profile: Profile = toml::from_str(document).unwrap();
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(!saved.contains("mcp_readonly_accessible"), "{saved}");
+        assert!(
+            !toml::from_str::<Profile>(&saved)
+                .unwrap()
+                .mcp_readonly_accessible
+        );
+
+        profile.mcp_readonly_accessible = true;
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(saved.contains("mcp_readonly_accessible = true"), "{saved}");
+        assert!(
+            toml::from_str::<Profile>(&saved)
+                .unwrap()
+                .mcp_readonly_accessible
+        );
     }
 
     fn profile_with_app_id_uri(app_id_uri: &str) -> Profile {

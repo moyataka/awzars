@@ -1,4 +1,5 @@
-use super::SESSION_DURATION_SECONDS;
+use super::{TargetName, SESSION_DURATION_SECONDS};
+use crate::auth::mcp::McpClientName;
 use crate::config::AuthorizedReadOnlyRequest;
 use crate::credential_process::protocol::CredentialProcessOutput;
 use crate::error::{AwzarsError, Result};
@@ -36,9 +37,62 @@ pub async fn issue_credentials(
     request: &AuthorizedReadOnlyRequest,
     source: CredentialProcessOutput,
 ) -> Result<ReadOnlyCredentials> {
+    issue_attributed(request, None, source).await
+}
+
+/// Like [`issue_credentials`], naming the authenticated MCP client in the
+/// session so CloudTrail shows which client obtained it.
+pub async fn issue_credentials_for_client(
+    request: &AuthorizedReadOnlyRequest,
+    client: &McpClientName,
+    source: CredentialProcessOutput,
+) -> Result<ReadOnlyCredentials> {
+    issue_attributed(request, Some(client), source).await
+}
+
+async fn issue_attributed(
+    request: &AuthorizedReadOnlyRequest,
+    client: Option<&McpClientName>,
+    source: CredentialProcessOutput,
+) -> Result<ReadOnlyCredentials> {
     let configuration = client_configuration(request, &source)?.build();
-    let client = aws_sdk_sts::Client::from_conf(configuration);
-    issue_with_client(&client, request).await
+    let sts = aws_sdk_sts::Client::from_conf(configuration);
+    issue_with_client(&sts, request, &role_session_name(request.target(), client)).await
+}
+
+const SESSION_NAME_PREFIX: &str = "awzars-read-only";
+/// STS limit for RoleSessionName.
+const SESSION_NAME_MAX: usize = 64;
+
+/// STS RoleSessionName (2..=64 characters of `[\w+=,.@-]`) naming the target
+/// and, for MCP issuance, the client, so CloudTrail can attribute the session.
+///
+/// Target and client names are validated to 1..=64 ASCII letters, digits,
+/// `_` or `-`, so they need no escaping and byte truncation stays on character
+/// boundaries; `.` cannot occur in them and separates the parts unambiguously.
+/// Over-long names are truncated so that each part keeps at least half of the
+/// shared budget when both are long.
+pub(crate) fn role_session_name(target: &TargetName, client: Option<&McpClientName>) -> String {
+    let target = target.to_string();
+    let mut name = format!("{SESSION_NAME_PREFIX}.");
+    match client {
+        None => {
+            let budget = SESSION_NAME_MAX - name.len();
+            name.push_str(&target[..target.len().min(budget)]);
+        }
+        Some(client) => {
+            let client = client.to_string();
+            let budget = SESSION_NAME_MAX - name.len() - 1;
+            let target_length = target
+                .len()
+                .min((budget / 2).max(budget.saturating_sub(client.len())));
+            let client_length = client.len().min(budget - target_length);
+            name.push_str(&target[..target_length]);
+            name.push('.');
+            name.push_str(&client[..client_length]);
+        }
+    }
+    name
 }
 
 fn client_configuration(
@@ -67,11 +121,12 @@ fn client_configuration(
 async fn issue_with_client(
     client: &aws_sdk_sts::Client,
     request: &AuthorizedReadOnlyRequest,
+    session_name: &str,
 ) -> Result<ReadOnlyCredentials> {
     let response = client
         .assume_role()
         .role_arn(request.scope().role().as_str())
-        .role_session_name("awzars-read-only")
+        .role_session_name(session_name)
         .duration_seconds(SESSION_DURATION_SECONDS)
         .policy(request.policy().as_str())
         .send()

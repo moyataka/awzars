@@ -14,6 +14,16 @@ struct SignalState {
 
 static SIGNAL: OnceCell<SignalState> = OnceCell::new();
 
+/// Signals deferred while cleanup is pending: interrupt, termination, terminal
+/// hangup (closing the window or dropping an SSH session) and quit, whose
+/// default action would also dump core with credentials in memory.
+const HANDLED_SIGNALS: [i32; 4] = [
+    signal_hook::consts::SIGINT,
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGQUIT,
+];
+
 pub struct InterruptionGuard(&'static SignalState);
 
 impl Drop for InterruptionGuard {
@@ -36,7 +46,7 @@ pub fn protect_cleanup() -> std::io::Result<InterruptionGuard> {
         let use_default_handler = Arc::new(AtomicBool::new(true));
         let mut registrations = Vec::new();
         let register = (|| {
-            for number in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            for number in HANDLED_SIGNALS {
                 registrations.push(signal_hook::flag::register_conditional_default(
                     number,
                     use_default_handler.clone(),
@@ -104,6 +114,34 @@ pub async fn until_interrupted<T>(
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn hangup_and_quit_are_deferred_while_cleanup_is_pending() {
+        const CHILD: &str = "AWZARS_INTERRUPT_HANGUP_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let _guard = protect_cleanup().unwrap();
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGHUP).unwrap();
+            assert!(matches!(check(), Err(AwzarsError::Interrupted(1))));
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGQUIT).unwrap();
+            assert!(matches!(check(), Err(AwzarsError::Interrupted(3))));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "util::interrupt::tests::hangup_and_quit_are_deferred_while_cleanup_is_pending",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{:?} {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn cleanup_guards_restore_normal_signal_delivery() {

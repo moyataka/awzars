@@ -79,6 +79,21 @@ fn profile_saves_reject_collisions_and_preserve_existing_state() {
         assert!(manager.form.is_some());
     }
 
+    // A save while another config update holds the update lock is refused
+    // and leaves config.toml as it is.
+    let held = crate::cli::commands::mcp_client::management_update_guard().unwrap();
+    let mut form = ProfileForm::from_profile("prod", &protected);
+    form.fields[5].value = "eu-west-1".into();
+    manager.form = Some(form);
+    manager.save_awzars_form();
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Error);
+    assert_eq!(
+        std::fs::read(crate::config::config_file().unwrap()).unwrap(),
+        original_config
+    );
+    assert!(manager.form.is_some());
+    drop(held);
+
     let mut form = ProfileForm::from_profile("prod", &protected);
     form.focused = 0;
     assert!(form.focused_field_mut().is_none());
@@ -585,4 +600,59 @@ fn delete_keeps_the_profile_when_keychain_items_cannot_be_removed() {
     assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
     assert!(!Config::load().unwrap().profiles.contains_key("kept"));
     assert!(!manager.profile_names.contains(&"kept".to_string()));
+}
+
+#[test]
+fn allow_ai_cannot_be_switched_on_from_a_tui_running_under_an_ai_agent() {
+    // The child's directory variable doubles as the AI marker: it is set in
+    // the child, so no process environment needs changing.
+    const TEST_DIRECTORY: &str = "AWZARS_TUI_ALLOW_AI_UNDER_AGENT_TEST";
+    let Ok(directory) = std::env::var(TEST_DIRECTORY) else {
+        return run_in_child(
+            "allow_ai_cannot_be_switched_on_from_a_tui_running_under_an_ai_agent",
+            TEST_DIRECTORY,
+        );
+    };
+    crate::config::set_config_dir_override(&directory).unwrap();
+    let under_agent = Profile {
+        lock_ai_markers: Some(vec![TEST_DIRECTORY.into()]),
+        ..tui_profile()
+    };
+    let without_agent = Profile {
+        lock_ai_markers: Some(vec!["AWZARS_TUI_ALLOW_AI_UNSET_MARKER".into()]),
+        ..tui_profile()
+    };
+    let already_allowed = Profile {
+        allow_ai: true,
+        ..under_agent.clone()
+    };
+    let mut config = tui_config(&directory);
+    config.set_profile("agent", under_agent.clone());
+    config.set_profile("human", without_agent.clone());
+    config.set_profile("granted", already_allowed.clone());
+    config.save().unwrap();
+    let mut manager = ConfigManager::new(Config::load().unwrap()).unwrap();
+
+    let save_with_allow_ai = |manager: &mut ConfigManager, name: &str, profile: &Profile| {
+        let mut form = ProfileForm::from_profile(name, profile);
+        form.toggles[crate::tui::form::TOGGLE_ALLOW_AI] = Some(true);
+        manager.form = Some(form);
+        manager.save_awzars_form();
+        manager.status.clone().unwrap()
+    };
+
+    let (level, message) = save_with_allow_ai(&mut manager, "agent", &under_agent);
+    assert_eq!(level, StatusLevel::Warning);
+    assert!(message.contains(TEST_DIRECTORY), "{message}");
+    assert!(message.contains("without an AI agent"), "{message}");
+    assert!(!Config::load().unwrap().profiles["agent"].allow_ai);
+
+    let (level, message) = save_with_allow_ai(&mut manager, "human", &without_agent);
+    assert_eq!(level, StatusLevel::Success, "{message}");
+    assert!(Config::load().unwrap().profiles["human"].allow_ai);
+
+    // Consent granted earlier from a terminal is not revoked by an edit.
+    let (level, message) = save_with_allow_ai(&mut manager, "granted", &already_allowed);
+    assert_eq!(level, StatusLevel::Success, "{message}");
+    assert!(Config::load().unwrap().profiles["granted"].allow_ai);
 }

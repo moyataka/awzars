@@ -14,8 +14,15 @@ pub(crate) async fn issue_mock(
         .endpoint_url(endpoint)
         .retry_config(aws_sdk_sts::config::retry::RetryConfig::disabled())
         .build();
-    let result = issue_with_client(&aws_sdk_sts::Client::from_conf(config), request).await;
+    let session_name = role_session_name(request.target(), None);
+    let result = issue_with_client(
+        &aws_sdk_sts::Client::from_conf(config),
+        request,
+        &session_name,
+    )
+    .await;
     let received = server.await.unwrap();
+    assert_eq!(received.parameters["RoleSessionName"], session_name);
     assert_eq!(received.parameters["Policy"], request.policy().as_str());
     assert_eq!(received.parameters["DurationSeconds"], "900");
     assert_eq!(
@@ -71,7 +78,11 @@ async fn exchange(body: &str, status: &str) -> (Result<ReadOnlyCredentials>, Req
         .build();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        issue_with_client(&aws_sdk_sts::Client::from_conf(config), &request),
+        issue_with_client(
+            &aws_sdk_sts::Client::from_conf(config),
+            &request,
+            &role_session_name(request.target(), Some(&"incident-agent".parse().unwrap())),
+        ),
     )
     .await
     .expect("mock STS exchange timed out");
@@ -96,7 +107,10 @@ async fn final_role_receives_mandatory_policy_and_only_final_credentials_are_ret
         "arn:aws:iam::123456789012:role/Workload"
     );
     assert_eq!(parameters["DurationSeconds"], "900");
-    assert_eq!(parameters["RoleSessionName"], "awzars-read-only");
+    assert_eq!(
+        parameters["RoleSessionName"],
+        "awzars-read-only.workload.incident-agent"
+    );
     assert_eq!(parameters["Policy"], authorized_request().policy().as_str());
 }
 
@@ -108,6 +122,7 @@ async fn generic_operation_policy_is_sent_on_the_final_role_exchange() {
         role_arn = "arn:aws:iam::123456789012:role/Workload"
         region = "ap-southeast-1"
         capabilities = ["aws-read"]
+        aws_read_operations = ["dynamodb/Query"]
     "#,
     )
     .unwrap();
@@ -194,4 +209,50 @@ fn private_output_is_bounded_and_reauthorization_precedes_delivery() {
     assert_eq!(decoded.version, 1);
     assert_eq!(decoded.session_token.as_deref(), Some("source-token"));
     assert!(output.len() <= 16 * 1024);
+}
+
+#[test]
+fn session_names_attribute_target_and_client_within_sts_limits() {
+    let name = |length: usize, fill: char| fill.to_string().repeat(length);
+    let valid = |session: &str| {
+        (2..=64).contains(&session.len())
+            && session
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_+=,.@-".contains(&byte))
+    };
+    let target: TargetName = "workload".parse().unwrap();
+    let client: McpClientName = "incident-agent".parse().unwrap();
+    assert_eq!(
+        role_session_name(&target, None),
+        "awzars-read-only.workload"
+    );
+    assert_eq!(
+        role_session_name(&target, Some(&client)),
+        "awzars-read-only.workload.incident-agent"
+    );
+    for target_length in [1, 8, 23, 46, 47, 64] {
+        let target: TargetName = name(target_length, 't').parse().unwrap();
+        let alone = role_session_name(&target, None);
+        assert!(valid(&alone), "{alone}");
+        assert!(alone.starts_with("awzars-read-only.t"), "{alone}");
+        for client_length in [1, 8, 23, 46, 64] {
+            let client: McpClientName = format!("C{}", name(client_length - 1, 'c'))
+                .parse()
+                .unwrap();
+            let session = role_session_name(&target, Some(&client));
+            assert!(valid(&session), "{session}");
+            let (_, parts) = session.split_once('.').unwrap();
+            let (target_part, client_part) = parts.split_once('.').unwrap();
+            assert!(!target_part.is_empty() && client_part.starts_with('C'));
+            // Each part keeps at least half the budget unless it is shorter.
+            assert!(target_part.len() >= target_length.min(23), "{session}");
+            assert!(client_part.len() >= client_length.min(23), "{session}");
+            if target_length + client_length <= 46 {
+                assert_eq!(
+                    target_part.len() + client_part.len(),
+                    target_length + client_length
+                );
+            }
+        }
+    }
 }

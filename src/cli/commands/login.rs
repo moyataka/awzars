@@ -84,7 +84,7 @@ pub struct LoginParams {
     pub headless: bool,
     pub no_sandbox: bool,
     pub remember_me: bool,
-    pub allow_insecure_remote_chrome: bool,
+    pub allow_insecure_remote_chrome: crate::browser::chromium::InsecureRemoteChrome,
 }
 
 /// Result of a successful login: credentials plus the role ARN that was
@@ -123,6 +123,8 @@ async fn sign_in(params: &LoginParams) -> Result<SamlSignIn> {
         crate::util::interrupt::until_interrupted(authenticate(&mut browser, params)).await;
     browser.shutdown().await;
     let response = saml_result?;
+    // A signal during shutdown is deferred, not delivered: stop before STS.
+    crate::util::interrupt::check()?;
 
     let assertion = SamlAssertion::parse(&response, &params.tenant_id, &params.app_id_uri)?;
     Ok(SamlSignIn {
@@ -552,16 +554,21 @@ pub(super) fn persist_credentials(
     identity: &str,
 ) -> Result<()> {
     CacheHandle::new(profile)?.store(credentials, identity)?;
-    if KeyringStorage::new(profile)?
-        .store_credentials(credentials, identity)
-        .is_err()
-    {
-        tracing::warn!(
-            "Sign-in succeeded, but the OS keyring could not save the credentials. \
-             Returning them for this request; the next process may need to sign in again."
-        );
+    if let Err(error) = KeyringStorage::new(profile)?.store_credentials(credentials, identity) {
+        tracing::warn!("{}", keyring_save_warning(&error));
     }
     Ok(())
+}
+
+/// The warning for issued credentials the OS keyring could not save. The
+/// keyring error carries the platform's reason (for example a locked keychain
+/// or a refused access prompt), never the credential values.
+fn keyring_save_warning(error: &AwzarsError) -> String {
+    format!(
+        "Sign-in succeeded, but the OS keyring could not save the credentials. \
+         Returning them for this request; the next process may need to sign in again. \
+         Cause: {error}"
+    )
 }
 
 /// Execute the login command
@@ -583,7 +590,17 @@ pub async fn execute(args: &Args) -> Result<()> {
     // not been explicitly approved. `--session-remember` persists the AI
     // consent answer for the rest of the terminal session; default is to
     // ask every invocation.
-    crate::auth::lock::enforce(&args.profile, profile, true, login_args.session_remember)?;
+    // Persistent AI consent covers the stored tenant, app and role only, so
+    // an override on the command line makes the gate ask again.
+    let identity_overridden = login_args.azure_tenant.is_some()
+        || login_args.azure_app.is_some()
+        || login_args.role_arn.is_some();
+    crate::auth::lock::enforce(
+        &args.profile,
+        &crate::auth::lock::gate_profile(profile, identity_overridden),
+        true,
+        login_args.session_remember,
+    )?;
 
     // A cache hit needs neither the refresh lock nor any prompt, so it never
     // waits behind another process's browser sign-in (#23).
@@ -667,7 +684,10 @@ pub async fn execute(args: &Args) -> Result<()> {
         headless: login_args.headless,
         no_sandbox: login_args.resolved_no_sandbox(profile),
         remember_me,
-        allow_insecure_remote_chrome: login_args.allow_insecure_remote_chrome,
+        allow_insecure_remote_chrome: crate::browser::chromium::InsecureRemoteChrome::resolve(
+            login_args.allow_insecure_remote_chrome,
+            false,
+        ),
     };
 
     // Profile scope re-checks stored credentials once it holds the lock.
@@ -956,6 +976,28 @@ mod tests {
         assert_eq!(output["AccessKeyId"], credentials.access_key_id);
     }
 
+    #[test]
+    fn keychain_write_failure_warning_names_the_keychain_error() {
+        crate::storage::keyring::test_keychain::install();
+        let credentials = credentials("warned-about-storage-failure");
+        crate::storage::keyring::test_keychain::fail_writes(true);
+        let error = KeyringStorage::new("warned-keychain-write")
+            .unwrap()
+            .store_credentials(&credentials, "identity")
+            .unwrap_err();
+        crate::storage::keyring::test_keychain::fail_writes(false);
+
+        let warning = keyring_save_warning(&error);
+        assert!(
+            warning.contains("could not save the credentials"),
+            "{warning}"
+        );
+        // The test keychain refuses writes with this platform error.
+        assert!(warning.contains("write refused"), "{warning}");
+        assert!(!warning.contains(&credentials.secret_access_key));
+        assert!(!warning.contains(credentials.session_token.as_deref().unwrap()));
+    }
+
     #[tokio::test]
     async fn quiet_login_suppresses_human_output_but_keeps_json() {
         use clap::Parser;
@@ -1201,7 +1243,9 @@ mod tests {
             access_key_id: access_key_id.to_string(),
             secret_access_key: "test-secret".to_string(),
             session_token: Some("test-token".to_string()),
-            expiration: Some((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339()),
+            expiration: Some(
+                (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string(),
+            ),
         }
     }
 
@@ -1458,8 +1502,9 @@ mod tests {
                 format!("<saml:AttributeValue>{role},{principal}</saml:AttributeValue>")
             })
             .collect();
-        let not_before = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let not_on_or_after = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let not_before = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string();
+        let not_on_or_after =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string();
         let xml = format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
   <saml:Assertion>

@@ -158,6 +158,52 @@ fn decode_cookie_store(
     Ok(Some(store))
 }
 
+/// Serialize a cookie store as JSON into a buffer allocated once at its
+/// final size.
+///
+/// A `Vec` that grows frees each smaller allocation without wiping it, so
+/// earlier copies of the cookie values would stay in freed heap memory;
+/// `Zeroizing` wipes only the last one. The size is measured first, then the
+/// JSON is written into a buffer that refuses to grow.
+fn cookie_store_json(store: &CookieStore) -> Result<Zeroizing<Vec<u8>>> {
+    let mut length = ByteCounter(0);
+    serde_json::to_writer(&mut length, store)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(length.0));
+    serde_json::to_writer(FixedCapacityWriter(&mut json), store)?;
+    Ok(json)
+}
+
+/// Counts the bytes written to it and keeps none.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Appends to a `Vec` only within its capacity, so it is never reallocated.
+struct FixedCapacityWriter<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for FixedCapacityWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.0.capacity() - self.0.len() {
+            return Err(std::io::Error::other(
+                "serialized cookie store outgrew its buffer",
+            ));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Decide whether a cookie-injection failure stops the sign-in.
 ///
 /// Headless sign-in cannot succeed without the cookies, so it fails now
@@ -217,6 +263,34 @@ fn should_close_browser(is_remote: bool) -> bool {
     !is_remote
 }
 
+/// Who permitted an unencrypted `ws://` remote Chrome connection, and so for
+/// which hosts it is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InsecureRemoteChrome {
+    /// `wss://` only.
+    #[default]
+    Refused,
+    /// The persisted profile setting: `ws://` only to a loopback host, such
+    /// as the local end of an SSH tunnel. A long-lived setting must not keep
+    /// allowing plaintext credentials across a network.
+    LoopbackOnly,
+    /// The explicit per-invocation `--allow-insecure-remote-chrome` flag.
+    AnyHost,
+}
+
+impl InsecureRemoteChrome {
+    /// The CLI flag wins over the profile setting.
+    pub fn resolve(cli_flag: bool, profile_setting: bool) -> Self {
+        if cli_flag {
+            Self::AnyHost
+        } else if profile_setting {
+            Self::LoopbackOnly
+        } else {
+            Self::Refused
+        }
+    }
+}
+
 /// Azure AD login browser automation
 pub struct AzureLoginBrowser {
     browser: Option<Browser>,
@@ -247,7 +321,7 @@ impl AzureLoginBrowser {
         no_sandbox: bool,
         remember_me: bool,
         profile: &str,
-        allow_insecure_remote_chrome: bool,
+        allow_insecure_remote_chrome: InsecureRemoteChrome,
     ) -> Result<Self> {
         crate::util::interrupt::check()?;
         // Check for remote Chrome URL.
@@ -277,7 +351,7 @@ impl AzureLoginBrowser {
     async fn connect_remote(
         ws_url: &str,
         headless: bool,
-        allow_insecure: bool,
+        allow_insecure: InsecureRemoteChrome,
         remember_me: bool,
         profile: &str,
     ) -> Result<Self> {
@@ -595,11 +669,10 @@ impl AzureLoginBrowser {
         }
         let store = CookieStore {
             version: 1,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at: jiff::Timestamp::now().to_string(),
             cookies: filtered,
         };
-        let mut json = Zeroizing::new(Vec::new());
-        serde_json::to_writer(&mut *json, &store)?;
+        let json = cookie_store_json(&store)?;
 
         // Encrypt the cookie payload
         let encrypted = super::cookie_crypto::encrypt(&self.profile, &json)?;
@@ -709,16 +782,28 @@ impl AzureLoginBrowser {
 
 /// Validate a Chrome DevTools WebSocket URL.
 ///
-/// Requires `wss://` by default (or `ws://` only if `allow_insecure` is true),
+/// Requires `wss://` by default (`ws://` only as `allow_insecure` permits),
 /// a non-empty host, and no embedded userinfo (username/password).
 /// Returns the parsed URL on success.
-fn validate_ws_url(raw: &str, allow_insecure: bool) -> Result<url::Url> {
+fn validate_ws_url(raw: &str, allow_insecure: InsecureRemoteChrome) -> Result<url::Url> {
     let parsed = url::Url::parse(raw)
         .map_err(|e| AwzarsError::Browser(format!("Invalid CHROME_REMOTE_URL: {}", e)))?;
 
     match parsed.scheme() {
         "wss" => {}
-        "ws" if allow_insecure => {}
+        "ws" if allow_insecure == InsecureRemoteChrome::AnyHost => {}
+        "ws" if allow_insecure == InsecureRemoteChrome::LoopbackOnly => {
+            if !is_loopback_url(&parsed) {
+                return Err(AwzarsError::Browser(
+                    "CHROME_REMOTE_URL uses ws:// (unencrypted) to a non-loopback host. \
+                     The profile's allow_insecure_remote_chrome setting permits ws:// only \
+                     to localhost, 127.0.0.0/8 or ::1, such as an SSH tunnel. Use wss://, \
+                     tunnel to a loopback port, or pass --allow-insecure-remote-chrome for \
+                     this invocation."
+                        .to_string(),
+                ));
+            }
+        }
         "ws" => {
             return Err(AwzarsError::Browser(
                 "CHROME_REMOTE_URL uses ws:// (unencrypted). \
@@ -879,32 +964,90 @@ mod tests {
 
     #[test]
     fn test_validate_ws_url_accepts_wss() {
-        assert!(validate_ws_url("wss://host:9222/devtools/browser/abc", false).is_ok());
+        assert!(validate_ws_url(
+            "wss://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::Refused
+        )
+        .is_ok());
     }
 
     #[test]
     fn test_validate_ws_url_rejects_ws_by_default() {
-        assert!(validate_ws_url("ws://host:9222/devtools/browser/abc", false).is_err());
+        assert!(validate_ws_url(
+            "ws://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::Refused
+        )
+        .is_err());
     }
 
     #[test]
     fn test_validate_ws_url_accepts_ws_with_insecure_flag() {
-        assert!(validate_ws_url("ws://host:9222/devtools/browser/abc", true).is_ok());
+        assert!(validate_ws_url(
+            "ws://host:9222/devtools/browser/abc",
+            InsecureRemoteChrome::AnyHost
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_profile_setting_allows_ws_only_to_loopback_hosts() {
+        for url in [
+            "ws://localhost:9222/devtools/browser/abc",
+            "ws://127.0.0.1:9222/devtools/browser/abc",
+            "ws://127.5.6.7:9222/devtools/browser/abc",
+            "ws://[::1]:9222/devtools/browser/abc",
+            "wss://chrome.example.com:9222/devtools/browser/abc",
+        ] {
+            assert!(
+                validate_ws_url(url, InsecureRemoteChrome::LoopbackOnly).is_ok(),
+                "{url}"
+            );
+        }
+        for url in [
+            "ws://chrome.example.com:9222/devtools/browser/abc",
+            "ws://10.0.0.42:9222/devtools/browser/abc",
+            "ws://localhost.example.com:9222/devtools/browser/abc",
+            "ws://[2001:db8::1]:9222/devtools/browser/abc",
+            "ws://[::ffff:10.0.0.1]:9222/devtools/browser/abc",
+        ] {
+            let error = validate_ws_url(url, InsecureRemoteChrome::LoopbackOnly).unwrap_err();
+            assert!(error.to_string().contains("non-loopback"), "{url}: {error}");
+            // The explicit flag still accepts them.
+            assert!(validate_ws_url(url, InsecureRemoteChrome::AnyHost).is_ok());
+        }
+        assert_eq!(
+            InsecureRemoteChrome::resolve(true, false),
+            InsecureRemoteChrome::AnyHost
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(true, true),
+            InsecureRemoteChrome::AnyHost
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(false, true),
+            InsecureRemoteChrome::LoopbackOnly
+        );
+        assert_eq!(
+            InsecureRemoteChrome::resolve(false, false),
+            InsecureRemoteChrome::Refused
+        );
     }
 
     #[test]
     fn test_validate_ws_url_rejects_http() {
-        assert!(validate_ws_url("http://host:9222/", false).is_err());
+        assert!(validate_ws_url("http://host:9222/", InsecureRemoteChrome::Refused).is_err());
     }
 
     #[test]
     fn test_validate_ws_url_rejects_userinfo() {
-        assert!(validate_ws_url("ws://user:pass@host:9222/", true).is_err());
+        assert!(
+            validate_ws_url("ws://user:pass@host:9222/", InsecureRemoteChrome::AnyHost).is_err()
+        );
     }
 
     #[test]
     fn test_validate_ws_url_rejects_garbage() {
-        assert!(validate_ws_url("not a url", false).is_err());
+        assert!(validate_ws_url("not a url", InsecureRemoteChrome::Refused).is_err());
     }
 
     #[test]
@@ -1158,6 +1301,51 @@ mod tests {
         );
     }
 
+    fn sample_cookie_store(count: usize) -> CookieStore {
+        CookieStore {
+            version: 1,
+            saved_at: "2026-01-01T00:00:00Z".into(),
+            cookies: (0..count)
+                .map(|index| SavedCookie {
+                    name: format!("cookie-{index}"),
+                    // Quotes, backslashes, control and non-ASCII characters
+                    // make the encoder write in many small pieces.
+                    value: "v\"\\\u{1}\u{e9}".repeat(40),
+                    domain: ".login.microsoftonline.com".into(),
+                    path: "/".into(),
+                    expires: -1.0,
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("None".into()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cookie_json_is_written_into_a_buffer_sized_up_front() {
+        for count in [0, 1, 50] {
+            let store = sample_cookie_store(count);
+            let json = cookie_store_json(&store).unwrap();
+            assert_eq!(json.as_slice(), serde_json::to_vec(&store).unwrap());
+            // Vec::with_capacity allocates exactly the requested capacity, so
+            // a buffer that grew would show spare capacity here.
+            assert_eq!(json.capacity(), json.len(), "{count} cookies");
+        }
+    }
+
+    #[test]
+    fn fixed_capacity_writer_refuses_to_reallocate() {
+        use std::io::Write;
+        let mut buffer = Vec::with_capacity(4);
+        let address = buffer.as_ptr();
+        let mut writer = FixedCapacityWriter(&mut buffer);
+        writer.write_all(b"abcd").unwrap();
+        assert!(writer.write_all(b"e").is_err());
+        assert_eq!(buffer, b"abcd");
+        assert_eq!((buffer.capacity(), buffer.as_ptr()), (4, address));
+    }
+
     #[test]
     fn test_cookie_store_roundtrip() {
         let store = CookieStore {
@@ -1227,9 +1415,15 @@ mod tests {
     async fn test_remote_shutdown_keeps_remote_chrome_running() {
         let (mut chrome, _profile, port, ws_url) = launch_throwaway_chrome();
 
-        let mut awz = AzureLoginBrowser::connect_remote(&ws_url, true, true, false, "test")
-            .await
-            .unwrap();
+        let mut awz = AzureLoginBrowser::connect_remote(
+            &ws_url,
+            true,
+            InsecureRemoteChrome::AnyHost,
+            false,
+            "test",
+        )
+        .await
+        .unwrap();
         let page = awz
             .browser
             .as_ref()

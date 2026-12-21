@@ -189,7 +189,7 @@ pub(crate) mod test_support {
                     secret_access_key: "test-secret".to_string(),
                     session_token: Some("test-token".to_string()),
                     expiration: Some(
-                        (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+                        (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string(),
                     ),
                 },
                 &identity,

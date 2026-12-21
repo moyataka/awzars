@@ -153,7 +153,9 @@ mod tests {
     fn credentials() -> CredentialProcessOutput {
         CredentialProcessOutput::new("cached-key", "test-secret")
             .with_session_token("test-token")
-            .with_expiration((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339())
+            .with_expiration(
+                (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string(),
+            )
     }
 
     #[test]

@@ -10,22 +10,8 @@ use std::io::IsTerminal;
 pub async fn execute(args: &Args) -> Result<()> {
     let config_args = ConfigureArgs::from_command(&args.command);
 
-    let mut config = match Config::load() {
-        Ok(c) => c,
-        Err(AwzarsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Config file doesn't exist yet — start fresh
-            Config::default()
-        }
-        Err(AwzarsError::Toml(msg)) => {
-            eprintln!("Warning: Existing config file is corrupted: {}", msg);
-            eprintln!("Fix the file manually, or remove it to start fresh.");
-            return Err(AwzarsError::Config(format!(
-                "Corrupted config file: {}",
-                msg
-            )));
-        }
-        Err(e) => return Err(e),
-    };
+    // Only supplies prompt defaults; the save below reads the file again.
+    let config = load_config()?;
 
     let (tenant_id, app_id_uri, role_arn, session_duration, remember_me) =
         if let Some(ref cfg) = config_args {
@@ -50,18 +36,11 @@ pub async fn execute(args: &Args) -> Result<()> {
         ..Default::default()
     };
 
-    let prev_profile = config.profiles.get(&args.profile).cloned();
-
-    // Create or update profile
-    let profile = build_profile(prev_profile.as_ref(), azure_config, role_arn, remember_me);
-
-    let identity_changed = prev_profile
-        .as_ref()
-        .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
-        .unwrap_or(false);
-
-    config.set_profile(&args.profile, profile);
-    config.save()?;
+    let SavedProfile {
+        was_new: is_new_profile,
+        identity_changed,
+        consent_cleared,
+    } = save_configured_profile(&args.profile, azure_config, role_arn, remember_me)?;
 
     if identity_changed {
         for warning in crate::config::cleanup::invalidate_cached_credentials(&args.profile) {
@@ -71,11 +50,15 @@ pub async fn execute(args: &Args) -> Result<()> {
 
     if !args.quiet {
         println!("Profile '{}' configured successfully", args.profile);
+        if consent_cleared {
+            println!(
+                "Persistent AI consent was turned off because the tenant, app or role changed."
+            );
+        }
     }
 
     // Add-time only, and only when a real terminal is attached so non-interactive
     // callers (CI, scripts) are never blocked on a prompt.
-    let is_new_profile = prev_profile.is_none();
     if is_new_profile && std::io::stdin().is_terminal() {
         let want_lock = Confirm::new()
             .with_prompt(format!(
@@ -91,6 +74,68 @@ pub async fn execute(args: &Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn load_config() -> Result<Config> {
+    match Config::load() {
+        Ok(c) => Ok(c),
+        Err(AwzarsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Config file doesn't exist yet — start fresh
+            Ok(Config::default())
+        }
+        Err(AwzarsError::Toml(msg)) => {
+            eprintln!("Warning: Existing config file is corrupted: {}", msg);
+            eprintln!("Fix the file manually, or remove it to start fresh.");
+            Err(AwzarsError::Config(format!(
+                "Corrupted config file: {}",
+                msg
+            )))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+struct SavedProfile {
+    was_new: bool,
+    identity_changed: bool,
+    consent_cleared: bool,
+}
+
+/// Save the values `configure` collected onto the profile as it is on disk now.
+///
+/// The prompts can stay open for a long time, so config.toml is read again
+/// here, under the same update lock the MCP management commands hold, and
+/// only this profile's configure fields change. A `revoke-mcp`,
+/// `set-mcp-access` or other edit made meanwhile is kept instead of being
+/// overwritten by the copy loaded before the prompts.
+fn save_configured_profile(
+    profile_name: &str,
+    azure: AzureConfig,
+    role_arn: Option<String>,
+    remember_me: Option<bool>,
+) -> Result<SavedProfile> {
+    crate::config::ensure_config_dir()?;
+    let _update_guard = super::mcp_client::management_update_guard()?;
+    let mut config = load_config()?;
+    let prev_profile = config.profiles.get(profile_name).cloned();
+    let mut profile = build_profile(prev_profile.as_ref(), azure, role_arn, remember_me);
+
+    let identity_changed = prev_profile
+        .as_ref()
+        .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
+        .unwrap_or(false);
+    let consent_cleared = prev_profile
+        .as_ref()
+        .map(|prev| crate::config::cleanup::drop_ai_consent_on_identity_change(prev, &mut profile))
+        .unwrap_or(false);
+
+    config.set_profile(profile_name, profile);
+    config.save()?;
+    Ok(SavedProfile {
+        was_new: prev_profile.is_none(),
+        identity_changed,
+        consent_cleared,
+    })
 }
 
 /// Build the profile to save from the values `configure` collected.
@@ -486,6 +531,80 @@ mod tests {
         assert_eq!(role, None);
         assert_eq!(duration, 3600);
         assert_eq!(remember, None);
+    }
+
+    #[test]
+    fn save_keeps_changes_made_while_the_prompts_were_open() {
+        const DIRECTORY: &str = "AWZARS_CONFIGURE_FRESH_SAVE_TEST";
+        let Ok(directory) = std::env::var(DIRECTORY) else {
+            let directory = tempfile::tempdir().unwrap();
+            // Re-runs this test binary itself, not an external program.
+            let test_binary = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
+            let output = std::process::Command::new(test_binary)
+                .args([
+                    "--exact",
+                    "cli::commands::configure::tests::save_keeps_changes_made_while_the_prompts_were_open",
+                ])
+                .env(DIRECTORY, directory.path())
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        crate::config::set_config_dir_override(&directory).unwrap();
+        let mut stored = stored_profile();
+        stored.mcp_readonly_accessible = true;
+        let mut config = Config::default();
+        config.set_profile("work", stored.clone());
+        config.set_profile("other", stored_profile());
+        config.save().unwrap();
+
+        // While configure prompts, MCP access is switched off, a lock is set
+        // and another profile changes.
+        let mut outside = Config::load().unwrap();
+        outside
+            .get_profile_mut("work")
+            .unwrap()
+            .mcp_readonly_accessible = false;
+        outside.get_profile_mut("work").unwrap().lock_verifier = Some("outside".into());
+        outside.get_profile_mut("other").unwrap().region = Some("ap-south-1".into());
+        outside.save().unwrap();
+
+        let azure = AzureConfig {
+            session_duration: 900,
+            ..stored.azure.clone()
+        };
+        let saved =
+            save_configured_profile("work", azure.clone(), stored.role_arn.clone(), Some(false))
+                .unwrap();
+        assert!(!saved.was_new);
+        let on_disk = Config::load().unwrap();
+        let work = on_disk.get_profile("work").unwrap();
+        assert_eq!(work.azure.session_duration, 900);
+        assert_eq!(work.remember_me, Some(false));
+        assert!(!work.mcp_readonly_accessible);
+        assert_eq!(work.lock_verifier.as_deref(), Some("outside"));
+        assert_eq!(
+            on_disk.get_profile("other").unwrap().region.as_deref(),
+            Some("ap-south-1")
+        );
+
+        // A concurrent holder of the update lock blocks the save.
+        let before = std::fs::read(crate::config::config_file().unwrap()).unwrap();
+        let guard = super::super::mcp_client::management_update_guard().unwrap();
+        assert!(save_configured_profile("work", azure, None, Some(true)).is_err());
+        drop(guard);
+        assert_eq!(
+            std::fs::read(crate::config::config_file().unwrap()).unwrap(),
+            before
+        );
     }
 
     #[test]

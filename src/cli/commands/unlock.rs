@@ -157,19 +157,118 @@ fn print_unlocked(profile_name: &str, token: &lock::UnlockToken, quiet: bool) {
         }
         _ => String::new(),
     };
-    let expiry = if token.ttl_secs == 0 {
-        "until session ends (no time expiry)".to_string()
-    } else {
-        let at = chrono::DateTime::<chrono::Local>::from(
-            std::time::UNIX_EPOCH
-                + std::time::Duration::from_secs(token.created_at.saturating_add(token.ttl_secs)),
-        );
-        format!("until {}", at.format("%Y-%m-%d %H:%M:%S %Z"))
-    };
+    let expiry = format_expiry(
+        token.created_at,
+        token.ttl_secs,
+        jiff::tz::TimeZone::system(),
+    );
     if !quiet {
         println!(
             "Profile '{}' unlocked for session {} {} (AI access: {}).{}",
             profile_name, token.scope_key, expiry, ai, sid_note,
         );
+    }
+}
+
+/// When a token created at `created_at` (UNIX seconds) with `ttl_secs`
+/// expires, as a wall-clock time in `zone`. `ttl_secs = 0` never expires;
+/// an expiry past what a timestamp can hold is shown as raw UNIX seconds.
+fn format_expiry(created_at: u64, ttl_secs: u64, zone: jiff::tz::TimeZone) -> String {
+    if ttl_secs == 0 {
+        return "until session ends (no time expiry)".to_string();
+    }
+    let secs = created_at.saturating_add(ttl_secs);
+    match i64::try_from(secs).map(jiff::Timestamp::from_second) {
+        Ok(Ok(at)) => format!(
+            "until {}",
+            at.to_zoned_datetime(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+        ),
+        _ => format!("until unix time {secs}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::tz::{offset, TimeZone};
+
+    /// 2026-12-21 00:00:00 UTC.
+    const CREATED_AT: u64 = 1_797_811_200;
+
+    #[test]
+    fn expiry_past_the_timestamp_range_is_shown_as_unix_seconds() {
+        // Saturates instead of wrapping around to 1970.
+        assert_eq!(
+            format_expiry(u64::MAX, 1, TimeZone::UTC),
+            format!("until unix time {}", u64::MAX)
+        );
+        assert_eq!(
+            format_expiry(u64::MAX - 10, 3600, TimeZone::UTC),
+            format!("until unix time {}", u64::MAX)
+        );
+        // Fits an i64 but not a jiff timestamp (past year 9999).
+        assert_eq!(
+            format_expiry(1 << 40, 3600, TimeZone::UTC),
+            format!("until unix time {}", (1u64 << 40) + 3600)
+        );
+        assert_eq!(
+            format_expiry(i64::MAX as u64, 1, TimeZone::UTC),
+            format!("until unix time {}", i64::MAX as u64 + 1)
+        );
+    }
+
+    #[test]
+    fn a_zero_ttl_never_expires_whatever_the_creation_time() {
+        for created_at in [0, CREATED_AT, u64::MAX] {
+            assert_eq!(
+                format_expiry(created_at, 0, TimeZone::UTC),
+                "until session ends (no time expiry)"
+            );
+        }
+    }
+
+    #[test]
+    fn expiry_keeps_second_precision_for_short_and_already_past_ttls() {
+        assert_eq!(
+            format_expiry(CREATED_AT, 1, TimeZone::UTC),
+            "until 2026-12-21 00:00:01 UTC"
+        );
+        assert_eq!(
+            format_expiry(CREATED_AT, 59, TimeZone::UTC),
+            "until 2026-12-21 00:00:59 UTC"
+        );
+        // A token whose expiry is already in the past still shows the time
+        // it expired at, not "now".
+        assert_eq!(
+            format_expiry(0, 1, TimeZone::UTC),
+            "until 1970-01-01 00:00:01 UTC"
+        );
+    }
+
+    #[test]
+    fn the_longest_allowed_ttl_lands_on_the_right_day() {
+        let hard_cap = LOCK_TTL_HARD_CAP_HOURS * 3600;
+        assert_eq!(hard_cap, 30 * 24 * 3600);
+        assert_eq!(
+            format_expiry(CREATED_AT, hard_cap, TimeZone::UTC),
+            "until 2027-01-20 00:00:00 UTC"
+        );
+        assert_eq!(
+            format_expiry(CREATED_AT, LOCK_TTL_SOFT_CAP_HOURS * 3600, TimeZone::UTC),
+            "until 2026-12-22 00:00:00 UTC"
+        );
+    }
+
+    #[test]
+    fn expiry_is_shown_in_the_given_zone_not_the_process_zone() {
+        let eight_hours = 8 * 3600;
+        assert_eq!(
+            format_expiry(CREATED_AT, eight_hours, TimeZone::UTC),
+            "until 2026-12-21 08:00:00 UTC"
+        );
+        let ahead = format_expiry(CREATED_AT, eight_hours, TimeZone::fixed(offset(7)));
+        assert!(ahead.starts_with("until 2026-12-21 15:00:00 "), "{ahead}");
+        let behind = format_expiry(CREATED_AT, eight_hours, TimeZone::fixed(offset(-10)));
+        assert!(behind.starts_with("until 2026-12-20 22:00:00 "), "{behind}");
     }
 }

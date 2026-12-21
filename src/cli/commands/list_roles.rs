@@ -44,7 +44,7 @@ pub async fn execute(args: &Args) -> Result<()> {
                 no_sandbox,
                 persistent_profile,
                 &args.profile,
-                false,
+                crate::browser::chromium::InsecureRemoteChrome::Refused,
             )
             .await?;
             browser.set_quiet(args.quiet);
@@ -61,6 +61,8 @@ pub async fn execute(args: &Args) -> Result<()> {
             })
             .await;
             browser.shutdown().await;
+            // A signal during shutdown is deferred, not delivered.
+            crate::util::interrupt::check()?;
             result
         })
         .await

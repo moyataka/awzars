@@ -18,8 +18,11 @@ async fn main() -> ExitCode {
         }
     );
     let private_output = private_credentials || matches!(&args.command, Command::EnrollMcp { .. });
+    // Operator read-only sessions print the same restricted keys, so they get
+    // the same core-dump protection; logging and errors stay normal for them.
+    let protect_secrets = private_output || matches!(&args.command, Command::ReadOnly { .. });
     install_panic_hook(private_output);
-    if private_output {
+    if protect_secrets {
         if let Err(error) = awzars::auth::mcp::protect_process_secrets() {
             eprintln!("Error: {error}");
             return ExitCode::from(2);

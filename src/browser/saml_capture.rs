@@ -21,7 +21,11 @@ where
     ContinueFuture: std::future::Future<Output = Result<()>>,
 {
     while let Some(event) = requests.next().await {
-        if is_saml_post(&event.request.method, &event.request.url) {
+        // Only a document navigation (the IdP's auto-submitted form) counts;
+        // a script's fetch/XHR/beacon POST to the same URL is passed through.
+        if event.resource_type == network::ResourceType::Document
+            && is_saml_post(&event.request.method, &event.request.url)
+        {
             return Ok(event);
         }
         if continue_request(event.request_id.clone()).await.is_err() {
@@ -176,10 +180,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_non_saml_request_does_not_end_capture() {
-        let event = |identifier: &str, method: &str| {
+        let event_of = |identifier: &str, method: &str, resource_type: &str| {
             std::sync::Arc::new(
                 serde_json::from_value::<fetch::EventRequestPaused>(serde_json::json!({
-                    "requestId": identifier, "frameId": "frame", "resourceType": "Document",
+                    "requestId": identifier, "frameId": "frame", "resourceType": resource_type,
                     "request": {
                         "url": "https://signin.aws.amazon.com/saml", "method": method,
                         "headers": {}, "initialPriority": "High", "referrerPolicy": "no-referrer"
@@ -188,10 +192,14 @@ mod tests {
                 .unwrap(),
             )
         };
+        let event = |identifier: &str, method: &str| event_of(identifier, method, "Document");
         let assertion = event("assertion", "POST");
         let mut requests = futures::stream::iter([
             event("cancelled", "GET"),
             event("continued", "GET"),
+            event_of("script-fetch", "POST", "Fetch"),
+            event_of("script-xhr", "POST", "XHR"),
+            event_of("beacon", "POST", "Ping"),
             assertion.clone(),
         ]);
         let mut continued = Vec::new();
@@ -205,7 +213,16 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(continued, ["cancelled", "continued"]);
+        assert_eq!(
+            continued,
+            [
+                "cancelled",
+                "continued",
+                "script-fetch",
+                "script-xhr",
+                "beacon"
+            ]
+        );
         assert!(std::sync::Arc::ptr_eq(&captured, &assertion));
         assert!(
             next_saml_request(&mut requests, |_| std::future::ready(Ok(())))

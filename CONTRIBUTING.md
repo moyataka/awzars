@@ -56,9 +56,9 @@ pip install pre-commit
 pre-commit install
 ```
 
-`pre-commit run --all-files` checks the whole tree. The first run downloads the hooks. The Betterleaks hook is built with Go, and pre-commit downloads Go if it isn't installed. The hook scans the staged diff, so `--all-files` doesn't rescan old files for secrets. CI runs the same hooks on the files a pull request changes.
+`pre-commit run --all-files` checks the whole tree. The first run downloads the hooks. The Betterleaks hook is built with Go, and pre-commit downloads Go if it isn't installed. The hook scans the staged diff, so `--all-files` doesn't rescan old files for secrets. CI runs the same hooks on the changes of every pull request and of every push to `dev` or `main`.
 
-The hook versions (`rev:`) are pinned, and Dependabot does not update them. Bump them with `pre-commit autoupdate` in a normal pull request with a CHANGELOG line.
+The hook versions (`rev:`) are pinned, and Dependabot does not update them. Each `rev:` is a commit SHA with a `# frozen: <tag>` comment; bump them with `pre-commit autoupdate --freeze` in a normal pull request with a CHANGELOG line.
 
 ## CI runners
 

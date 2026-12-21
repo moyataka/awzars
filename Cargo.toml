@@ -2,6 +2,9 @@
 name = "awzars"
 version = "1.0.6"
 edition = "2021"
+# Lowest toolchain that builds the locked dependency set: the AWS SDK crates
+# declare 1.94.1 (awzars itself needs 1.89 for File::try_lock).
+rust-version = "1.94.1"
 authors = ["paul <awzars.net141@passmail.net>"]
 license = "MIT"
 description = "Modern Rust-based Azure AD to AWS credential federation"
@@ -75,7 +78,7 @@ base64 = "0.23"
 flate2 = "1.0"
 
 # Date/time
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "1"
 
 # Error handling
 thiserror = "2.0"
@@ -120,9 +123,12 @@ tempfile = "3.9"
 
 # Per-profile password lock: Argon2id for verifier hashing.
 argon2 = "0.5"
+# Pinned exactly: it decides what the AI-consent gate treats as an agent.
+is-ai-agent = "=0.10.0"
 # Session unlock tokens: fingerprint of the lock verifier they were minted
 # under. Same major as the copy already pulled in by aws-sigv4.
 sha2 = "0.11"
+hmac = "0.13"
 
 # Per-profile password lock: getsid() / kill(sid, 0) for session-scoped unlock tokens.
 # `term` adds termios bindings used to disable ECHO when reading a password

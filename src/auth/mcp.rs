@@ -100,9 +100,39 @@ impl McpSecret {
     }
 }
 
+/// Upper bounds on the Argon2 parameters a stored verifier may ask for. They
+/// cap the cost of one verification without pinning today's parameters
+/// (m=64 MiB, t=3, p=4), so the hashing parameters can change while older
+/// verifiers keep working.
+const MAX_VERIFIER_M_COST_KIB: u32 = 256 * 1024;
+const MAX_VERIFIER_T_COST: u32 = 16;
+const MAX_VERIFIER_P_COST: u32 = 16;
+
+/// An Argon2id verifier for an enrolled client's secret.
+///
+/// A verifier read from config.toml that fails [`McpSecretVerifier::try_from`]
+/// still loads, so one bad grant cannot stop the whole config file from
+/// loading. It is kept unchanged on save and never verifies a secret; the
+/// client must be revoked and enrolled again.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct McpSecretVerifier(String);
+#[serde(from = "StoredMcpSecretVerifier", into = "String")]
+pub struct McpSecretVerifier {
+    phc: String,
+    usable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct StoredMcpSecretVerifier(String);
+
+impl From<StoredMcpSecretVerifier> for McpSecretVerifier {
+    fn from(stored: StoredMcpSecretVerifier) -> Self {
+        McpSecretVerifier::try_from(stored.0.clone()).unwrap_or(Self {
+            phc: stored.0,
+            usable: false,
+        })
+    }
+}
 
 impl fmt::Debug for McpSecretVerifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -121,27 +151,40 @@ impl TryFrom<String> for McpSecretVerifier {
         let hash = argon2::password_hash::PasswordHash::new(&value).map_err(|_| invalid())?;
         if hash.algorithm.as_str() != "argon2id"
             || hash.version != Some(19)
-            || hash.params.get_decimal("m") != Some(65536)
-            || hash.params.get_decimal("t") != Some(3)
-            || hash.params.get_decimal("p") != Some(4)
             || hash.salt.is_none()
             || hash.hash.is_none()
         {
             return Err(invalid());
         }
-        Ok(Self(value))
+        // Each parameter must be stated explicitly; argon2 would otherwise
+        // fill in its own defaults.
+        let stated = |name| hash.params.get_decimal(name).is_some();
+        if !(stated("m") && stated("t") && stated("p")) {
+            return Err(invalid());
+        }
+        let params = argon2::Params::try_from(&hash).map_err(|_| invalid())?;
+        if params.m_cost() > MAX_VERIFIER_M_COST_KIB
+            || params.t_cost() > MAX_VERIFIER_T_COST
+            || params.p_cost() > MAX_VERIFIER_P_COST
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            phc: value,
+            usable: true,
+        })
     }
 }
 
 impl From<McpSecretVerifier> for String {
     fn from(value: McpSecretVerifier) -> Self {
-        value.0
+        value.phc
     }
 }
 
 impl McpSecretVerifier {
     pub fn verifies(&self, secret: &McpSecret) -> bool {
-        crate::auth::lock::verify_password(secret.expose(), &self.0)
+        self.usable && crate::auth::lock::verify_password(secret.expose(), &self.phc)
     }
 }
 
@@ -206,6 +249,64 @@ mod tests {
         let mut input = std::io::Cursor::new(vec![b'A'; 4096]);
         assert!(McpSecret::from_reader(&mut input).is_err());
         assert_eq!(input.position(), 46);
+    }
+
+    #[test]
+    fn verifiers_accept_other_bounded_hash_parameters() {
+        use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+        // A verifier hashed with other parameters (here the argon2 crate's
+        // m=19456,t=2,p=1 default) stays valid after a parameter change.
+        let secret = McpSecret::generate().unwrap();
+        let phc = argon2::Argon2::default()
+            .hash_password(
+                secret.expose().as_bytes(),
+                &SaltString::generate(&mut OsRng),
+            )
+            .unwrap()
+            .to_string();
+        assert!(!phc.contains("m=65536"), "{phc}");
+        let verifier = McpSecretVerifier::try_from(phc).unwrap();
+        assert!(verifier.verifies(&secret));
+        assert!(!verifier.verifies(&McpSecret::generate().unwrap()));
+
+        let current = String::from(secret.verifier().unwrap());
+        for accepted in [
+            current.replace("m=65536", "m=262144"),
+            current.replace("t=3", "t=16"),
+            current.replace("p=4", "p=16"),
+        ] {
+            assert!(McpSecretVerifier::try_from(accepted).is_ok());
+        }
+        for rejected in [
+            current.replace("m=65536", "m=262145"),
+            current.replace("t=3", "t=17"),
+            current.replace("p=4", "p=17"),
+            current.replace("t=3", "t=0"),
+            current.replace(",t=3", ""),
+        ] {
+            assert!(McpSecretVerifier::try_from(rejected).is_err());
+        }
+    }
+
+    #[test]
+    fn unusable_stored_verifiers_load_but_never_verify() {
+        let secret = McpSecret::generate().unwrap();
+        let current = String::from(secret.verifier().unwrap());
+        for stored in [
+            current.replace("m=65536", "m=999999999"),
+            "PRIVATE-SECRET".to_owned(),
+        ] {
+            let document = format!("verifier = {}\n", toml::Value::String(stored.clone()));
+            #[derive(Deserialize, Serialize)]
+            struct Document {
+                verifier: McpSecretVerifier,
+            }
+            let loaded: Document = toml::from_str(&document).unwrap();
+            assert!(!loaded.verifier.verifies(&secret));
+            assert!(!format!("{:?}", loaded.verifier).contains(&stored));
+            // Saving keeps the stored value so a later fix can recover it.
+            assert_eq!(toml::to_string(&loaded).unwrap(), document);
+        }
     }
 
     #[test]

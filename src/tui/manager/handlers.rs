@@ -204,7 +204,16 @@ impl ConfigManager {
             Ok((name, mut profile)) => {
                 // Read config.toml again right before writing and change only
                 // this profile, so changes made outside the TUI since it was
-                // loaded are kept. The re-read is best effort: no file lock.
+                // loaded are kept. The update lock keeps an MCP management
+                // command or `configure` from writing in between.
+                let update_guard = match crate::cli::commands::mcp_client::management_update_guard()
+                {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        self.status = Some((StatusLevel::Error, format!("Not saved: {}", e)));
+                        return;
+                    }
+                };
                 let mut updated_config = match crate::config::Config::load() {
                     Ok(config) => config,
                     Err(e) => {
@@ -249,9 +258,32 @@ impl ConfigManager {
                     profile.mcp_readonly_accessible = prev.mcp_readonly_accessible;
                 }
 
+                // Persistent AI consent must come from a human. When this TUI
+                // itself runs under an AI agent, refuse to switch it on; an
+                // already-granted consent is left as it is.
+                let ai_consent_refused = if profile.allow_ai
+                    && !prev_profile.as_ref().is_some_and(|prev| prev.allow_ai)
+                {
+                    crate::auth::lock::detect_ai_context(&profile)
+                } else {
+                    None
+                };
+                if ai_consent_refused.is_some() {
+                    profile.allow_ai = false;
+                }
+
                 let identity_changed = prev_profile
                     .as_ref()
                     .map(|prev| crate::config::cleanup::credential_identity_changed(prev, &profile))
+                    .unwrap_or(false);
+                let consent_cleared = prev_profile
+                    .as_ref()
+                    .map(|prev| {
+                        crate::config::cleanup::drop_ai_consent_on_identity_change(
+                            prev,
+                            &mut profile,
+                        )
+                    })
                     .unwrap_or(false);
 
                 updated_config.set_profile(&name, profile);
@@ -260,12 +292,26 @@ impl ConfigManager {
                     return;
                 }
                 self.config = updated_config;
+                drop(update_guard);
 
                 // Wipe stale cached/keyring STS credentials so the next
                 // `credential-process` call re-authenticates against the
                 // current profile rather than returning a session minted for
                 // the previous role / tenant / app id.
                 let mut warnings: Vec<String> = Vec::new();
+                if let Some(marker) = ai_consent_refused {
+                    warnings.push(format!(
+                        "{}: allow AI was not turned on because an AI agent was detected ({}); \
+                         enable it from a terminal without an AI agent",
+                        name, marker
+                    ));
+                }
+                if consent_cleared {
+                    warnings.push(format!(
+                        "{}: persistent AI consent turned off because the tenant, app or role changed",
+                        name
+                    ));
+                }
                 if identity_changed {
                     warnings.extend(
                         crate::config::cleanup::invalidate_cached_credentials(&name)
@@ -282,7 +328,7 @@ impl ConfigManager {
                     Some((
                         StatusLevel::Warning,
                         format!(
-                            "Profile '{}' saved (credential cache cleanup warnings: {})",
+                            "Profile '{}' saved (warnings: {})",
                             name,
                             warnings.join("; ")
                         ),

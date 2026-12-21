@@ -40,7 +40,7 @@ remains the mature, widely-deployed option.
 | Installation | `npm install -g` | `cp` one binary |
 | Memory zeroing | Best-effort GC | `zeroize` (Drop-based) on every secret |
 | Cookie persistence | n/a (or plaintext) | ChaCha20-Poly1305 with rotating keyring-backed keys |
-| AI-agent fence | n/a | Opt-in per-profile password lock + `CLAUDECODE` / `AI_AGENT` consent gate |
+| AI-agent fence | n/a | Opt-in per-profile password lock + AI-agent consent gate (`CLAUDECODE`, `AI_AGENT` and the agents known to `is-ai-agent`) |
 | TUI config manager | n/a | `awzars tui` (full CRUD on `<config-dir>/config.toml` and `~/.aws/config`) |
 | Headless re-auth | Manual flag plumbing | Automatic in `credential-process` via saved cookies |
 | Remote Chrome | Limited | `CHROME_REMOTE_URL`; `ws://` only behind an explicit flag (`wss://` not usable yet, see [Remote Chrome](#remote-chrome)) |
@@ -526,7 +526,10 @@ awzars --profile work read-only --target workload --capability s3-list-buckets
 ```
 
 Stdout contains standard AWS credential-process JSON with live temporary keys;
-capture it privately rather than logging or returning it to an agent. The
+capture it privately rather than logging or returning it to an agent. When
+stdout is a terminal, `read-only` refuses unless `--show-secrets` is given.
+Sessions are named `awzars-read-only.<target>` (`.<client>` added for MCP
+clients), so CloudTrail shows which target and client each one served. The
 profile's password and AI gates apply when `--client` is omitted. An explicitly
 enrolled MCP client can authenticate through stdin and obtain only approved
 sessions while normal access stays locked; see below.
@@ -554,9 +557,9 @@ without loading AWS profile, credential or endpoint overrides.
 | `s3-list-buckets` | `s3:ListAllMyBuckets`; account-wide bucket metadata, no object reads |
 | `ec2-describe-instances` | `ec2:DescribeInstances`; all instances in the configured region |
 | `eks-describe-cluster` | `eks:DescribeCluster`; clusters in the final role's account and configured region |
-| `aws-read` | Exact IAM actions mapped to one approved `--aws-operation`; requires explicit target and client opt-in |
+| `aws-read` | Exact IAM actions mapped to one approved `--aws-operation` that the target lists in `aws_read_operations`; optional `aws_read_resources`; requires explicit target and client opt-in |
 
-The pinned catalog currently covers 7,822 operations in 402 AWS SDK service
+The pinned catalog currently covers 7,774 operations in 400 AWS SDK service
 interfaces, including DynamoDB data reads and Personalize recommendations.
 This count describes generated coverage, not a live test or individual security
 audit of every API. `aws-read` never issues one session with every catalog action.
@@ -590,7 +593,10 @@ to read the next page. Operation details include the AWS CLI command and mapped
 IAM actions.
 
 To authorize catalog reads, explicitly add `"aws-read"` to the target's
-`capabilities` and enroll the client with `--capability aws-read`. Existing
+`capabilities`, list the allowed operations in `aws_read_operations` (and
+optionally the allowed resource ARNs in `aws_read_resources`; see the
+[catalog contract](docs/aws-read-catalog.md)), and enroll the client with
+`--capability aws-read`. Existing
 registrations do not gain this capability automatically; changing target
 settings requires re-enrollment. Each private credential request then includes
 `--capability aws-read --aws-operation dynamodb/Query`.
@@ -818,8 +824,11 @@ aws ec2 describe-instances --profile work
 Requires `awzars login --remember-me` once first to establish the persistent browser session.
 
 Local headless refresh requires `remember_me = true` (the default for
-`credential-process`). An explicit `remember_me = false` fails before Chrome
-starts; enable remembering or set `headless = false` to sign in visibly.
+`credential-process`) or a saved cookie store (`cookies.enc`, for example from a
+remote Chrome sign-in). With an explicit `remember_me = false` and no cookie
+store it fails before Chrome starts; enable remembering or set
+`headless = false` to sign in visibly. With a cookie store, the saved cookies
+are injected into a temporary profile and are not saved again afterwards.
 Remote Chrome manages its own session and is exempt from this check.
 
 ### TUI config manager
@@ -993,7 +1002,8 @@ and prints a warning.
 > support, so a `wss://` URL passes the check above but the connection fails.
 > Remote Chrome works only over `ws://` with `--allow-insecure-remote-chrome`
 > (for `credential-process`, the flag or the profile's
-> `allow_insecure_remote_chrome = true`). The sign-in traffic is then
+> `allow_insecure_remote_chrome = true`, which accepts `ws://` only to
+> `localhost`, `127.0.0.0/8` or `::1`). The sign-in traffic is then
 > unencrypted, so keep the connection on loopback, for example through an
 > SSH tunnel. `list-roles` has no such flag and cannot use a remote Chrome.
 
@@ -1036,7 +1046,8 @@ require an interactive sign-in. Unset `CHROME_REMOTE_URL` to make subsequent
 `awzars credential-process` refreshes use **local** headless Chrome with those
 cookies. While the variable remains set, refreshes continue using remote
 Chrome and require their own `--allow-insecure-remote-chrome` flag or the
-profile's `allow_insecure_remote_chrome = true` setting for `ws://`.
+profile's `allow_insecure_remote_chrome = true` setting for `ws://` (the
+profile setting covers loopback hosts only).
 
 See `CLAUDE.md` for full SSH-port-forward variants (Chrome on macOS, awzars on
 Linux, etc.).
@@ -1160,9 +1171,11 @@ so a persistent session exists for silent refreshes.
   (always on Linux, best-effort on macOS), so a recycled session id does not
   inherit a stale token. A token that fails any check is refused.
 - **TLS 1.2+ via rustls.** No OpenSSL anywhere on the credential path.
-- **Atomic writes with `O_EXCL | O_NOFOLLOW`.** Every persisted secret
+- **Atomic writes through an exclusive temp file.** Every persisted secret
   (`config.toml`, `cookies.enc`, unlock tokens, `~/.aws/config`) goes through
-  `util::atomic_write`, which defeats same-UID symlink-planting.
+  `util::atomic_write`: a uniquely named temp file created with
+  `O_CREAT | O_EXCL` (the `tempfile` crate), synced, then renamed over the
+  target, which defeats same-UID symlink-planting.
 - **Size caps on parsed input.** SAML assertions are rejected before decode
   past 256 KB, `config.toml` reads cap at 1 MiB, and the unlock-token GC
   reads each candidate file with an 8 KiB limit so a planted
@@ -1181,8 +1194,10 @@ To report a vulnerability, follow [`SECURITY.md`](SECURITY.md).
 
 ### Hardening against AI agents in the same shell
 
-awzars's built-in AI-consent gate refuses credential operations when
-`CLAUDECODE` or `AI_AGENT` is set in the environment. This stops *casual*
+awzars's built-in AI-consent gate refuses credential operations when the
+environment shows an AI coding agent: `CLAUDECODE`, `AI_AGENT`, or another
+agent's variable known to the [`is-ai-agent`](https://crates.io/crates/is-ai-agent)
+crate (Codex, Cursor, Gemini CLI, Copilot and others). This stops *casual*
 leakage (you forgot you'd unlocked, then opened Claude Code in the same
 shell). It does **not** stop an adversarial AI that runs `unset CLAUDECODE`
 before invoking `awzars`.
@@ -1208,6 +1223,11 @@ Or require explicit human approval on every call:
   }
 }
 ```
+
+If you use restricted sessions for an MCP server, also deny the agent
+`Bash(awzars read-only *)`, `Bash(awzars enroll-mcp *)` and
+`Bash(awzars set-mcp-access *)`. The MCP server calls `read-only --client`
+itself; the agent never needs to.
 
 ## Requirements
 

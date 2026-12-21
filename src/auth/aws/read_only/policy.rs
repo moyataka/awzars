@@ -80,6 +80,14 @@ impl ReviewedReadPermission for EksClusterInspection {
     }
 }
 
+/// API Gateway resources whose reads return API key values.
+const API_KEY_PATHS: [&str; 4] = [
+    "arn:aws:apigateway:*::/apikeys",
+    "arn:aws:apigateway:*::/apikeys/*",
+    "arn:aws:apigateway:*::/usageplans/*/keys",
+    "arn:aws:apigateway:*::/usageplans/*/keys/*",
+];
+
 #[derive(Debug)]
 pub struct ApprovedSessionPolicy(SessionPolicy);
 
@@ -87,15 +95,26 @@ impl ApprovedSessionPolicy {
     pub(crate) fn for_operation(
         operation: &super::ApprovedAwsOperation,
         scope: &ReadOnlyScope,
+        resources: &[super::ResourceArn],
     ) -> Result<Self> {
         let actions = operation.actions();
+        // Without configured resources the session covers the target account
+        // (the account statement below); with them, only those resources.
+        let allowed = if resources.is_empty() {
+            json!("*")
+        } else {
+            json!(resources
+                .iter()
+                .map(super::ResourceArn::as_str)
+                .collect::<Vec<_>>())
+        };
         let permitted_actions = actions
             .iter()
             .map(String::as_str)
             .chain(operation.requires_s3_decryption().then_some("kms:Decrypt"))
             .collect::<Vec<_>>();
         let mut statements = vec![
-            json!({"Effect":"Allow", "Action":actions, "Resource":"*"}),
+            json!({"Effect":"Allow", "Action":actions, "Resource":allowed}),
             json!({"Effect":"Deny", "NotAction":permitted_actions, "Resource":"*"}),
             json!({"Effect":"Deny", "Action":"*", "Resource":"*", "Condition":{
                 "Null":{"aws:ResourceAccount":"false"},
@@ -107,6 +126,13 @@ impl ApprovedSessionPolicy {
                 json!({"Effect":"Deny", "Action":permitted_actions, "Resource":"*", "Condition":{
                     "StringNotEquals":{"aws:RequestedRegion":scope.region().as_str()}
                 }}),
+            );
+        }
+        if actions.iter().any(|action| action == "apigateway:GET") {
+            // One action authorizes every API Gateway read, including the
+            // ones that return API key values.
+            statements.push(
+                json!({"Effect":"Deny", "Action":"apigateway:GET", "Resource":API_KEY_PATHS}),
             );
         }
         if operation.requires_s3_decryption() {
@@ -235,7 +261,7 @@ mod tests {
             RegionName::try_from("ap-southeast-1".to_owned()).unwrap(),
         );
         let operation = "dynamodb/Query".parse().unwrap();
-        let policy = ApprovedSessionPolicy::for_operation(&operation, &scope).unwrap();
+        let policy = ApprovedSessionPolicy::for_operation(&operation, &scope, &[]).unwrap();
         let document: serde_json::Value = serde_json::from_str(policy.as_str()).unwrap();
         let statements = document["Statement"].as_array().unwrap();
         assert_eq!(
@@ -261,7 +287,7 @@ mod tests {
         assert!(ReadOnlyCapability::AwsRead.policy(&scope).is_err());
         let global = "iam/ListRoles".parse().unwrap();
         let global: serde_json::Value = serde_json::from_str(
-            ApprovedSessionPolicy::for_operation(&global, &scope)
+            ApprovedSessionPolicy::for_operation(&global, &scope, &[])
                 .unwrap()
                 .as_str(),
         )
@@ -281,7 +307,8 @@ mod tests {
             RegionName::try_from("ap-southeast-1".to_owned()).unwrap(),
         );
         let policy =
-            ApprovedSessionPolicy::for_operation(&"s3/GetObject".parse().unwrap(), &scope).unwrap();
+            ApprovedSessionPolicy::for_operation(&"s3/GetObject".parse().unwrap(), &scope, &[])
+                .unwrap();
         let document: serde_json::Value = serde_json::from_str(policy.as_str()).unwrap();
         let statements = document["Statement"].as_array().unwrap();
         let decryption = statements
@@ -312,11 +339,59 @@ mod tests {
         assert!(!policy.as_str().contains("GenerateDataKey"));
         assert!(policy.as_str().len() <= 2048);
         let listing =
-            ApprovedSessionPolicy::for_operation(&"s3/ListBuckets".parse().unwrap(), &scope)
+            ApprovedSessionPolicy::for_operation(&"s3/ListBuckets".parse().unwrap(), &scope, &[])
                 .unwrap();
         assert!(!listing.as_str().contains("kms:Decrypt"));
         assert!("kms/Decrypt"
             .parse::<super::super::ApprovedAwsOperation>()
             .is_err());
+    }
+
+    #[test]
+    fn api_gateway_reads_never_reach_api_key_values() {
+        let scope = ReadOnlyScope::new(
+            RoleArn::try_from("arn:aws:iam::123456789012:role/Example".to_owned()).unwrap(),
+            RegionName::try_from("ap-southeast-1".to_owned()).unwrap(),
+        );
+        let statements = |operation: &str| {
+            let policy =
+                ApprovedSessionPolicy::for_operation(&operation.parse().unwrap(), &scope, &[])
+                    .unwrap();
+            serde_json::from_str::<serde_json::Value>(policy.as_str()).unwrap()["Statement"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let deny = json!({"Effect":"Deny", "Action":"apigateway:GET", "Resource":API_KEY_PATHS});
+        assert!(statements("apigateway/GetRestApis").contains(&deny));
+        assert!(!statements("dynamodb/Query").contains(&deny));
+    }
+
+    #[test]
+    fn configured_resources_replace_the_wildcard_allow() {
+        let scope = ReadOnlyScope::new(
+            RoleArn::try_from("arn:aws:iam::123456789012:role/Example".to_owned()).unwrap(),
+            RegionName::try_from("ap-southeast-1".to_owned()).unwrap(),
+        );
+        let resources = [
+            super::super::ResourceArn::try_from("arn:aws:s3:::example-bucket".to_owned()).unwrap(),
+            super::super::ResourceArn::try_from("arn:aws:s3:::example-bucket/*".to_owned())
+                .unwrap(),
+        ];
+        let policy = ApprovedSessionPolicy::for_operation(
+            &"s3/GetObject".parse().unwrap(),
+            &scope,
+            &resources,
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(policy.as_str()).unwrap();
+        assert_eq!(
+            document["Statement"][0]["Resource"],
+            json!([
+                "arn:aws:s3:::example-bucket",
+                "arn:aws:s3:::example-bucket/*"
+            ])
+        );
+        assert!(policy.as_str().len() <= 2048);
     }
 }

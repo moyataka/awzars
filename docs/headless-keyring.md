@@ -59,7 +59,9 @@ credential_process = /path/to/awzars credential-process --profile default --allo
 ```
 
 Alternatively, set `allow_insecure_remote_chrome = true` under
-`[profiles.default]` in the awzars `config.toml`. Unlock the OS keyring using
+`[profiles.default]` in the awzars `config.toml`; this persisted setting
+accepts `ws://` only to a loopback host (`localhost`, `127.0.0.0/8` or `::1`),
+while the flag accepts any host. Unlock the OS keyring using
 option 1 below and repeat the login so its credentials can be saved.
 
 ### Remote Chrome's window and session

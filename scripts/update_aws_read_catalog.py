@@ -3,6 +3,21 @@
 
 No AWS account or credentials are used. Missing classifications or mappings,
 mutating permissions, credential retrieval and known stateful reads fail closed.
+
+The exclusions are a reviewed best-effort filter, not a guarantee: AWS reads
+whose responses can carry secrets are excluded when they are known. Each
+read-only target still lists the operations it allows (`aws_read_operations`).
+
+The catalog is written as two files. FILE (`catalog.json`) holds what the
+binary embeds: the approved operations, their services and the snapshot
+metadata. The sibling `FILE-excluded` (`catalog-excluded.json`) lists every
+excluded operation with its reason; it is kept for review and refiltering
+only and is never compiled in.
+
+`--refilter FILE` applies the current rules to a pinned catalog without
+network access and rewrites both files. `--check FILE` fails when either file
+differs from that result, so CI can prove the committed catalog matches the
+rules in this script.
 """
 
 import argparse
@@ -19,7 +34,9 @@ SOURCE = "https://servicereference.us-east-1.amazonaws.com/v1/"
 PROPERTIES = ("IsWrite", "IsPermissionManagement", "IsTaggingOnly")
 SENSITIVE = re.compile(
     r"credential|password|secretvalue|accesskey|token|apikey|authcode|"
-    r"clientsecret|privatekey|signingcertificate|streamkey|signed.*url|sessionurl",
+    r"clientsecret|privatekey|signingcertificate|streamkey|signed.*url|sessionurl|"
+    r"upload.*url|presign|unlockcode|iceserver|computeaccess|instanceaccess|"
+    r"jobdetails|sampleconfiguration|parametersfor(export|import)|parameterhistory",
     re.IGNORECASE,
 )
 EXCLUDED_ACTIONS = {
@@ -42,6 +59,43 @@ EXCLUDED_ACTIONS = {
     "s3:GetDataAccess",  # Returns temporary credentials, including write grants.
     "states:GetActivityTask",  # Assigns work and returns a task token.
     "wisdom:GetNextMessage",  # Conversational execution, not stored-data inspection.
+    "cassandra:Select",  # Table-data read, also mapped to Keyspaces metadata calls.
+}
+# Reads whose responses are known to carry credentials, keys, plaintext
+# configuration values or raw data beyond what the operation name suggests.
+EXCLUDED_OPERATIONS = {
+    "amplify/GetApp", "amplify/GetBranch", "amplify/ListApps", "amplify/ListBranches",
+    "apprunner/DescribeService",
+    "batch/DescribeJobDefinitions",
+    "chime/GetAttendee", "chime/ListAttendees",
+    "chime-sdk-meetings/GetAttendee", "chime-sdk-meetings/ListAttendees",
+    "codebuild/BatchGetProjects",
+    "codepipeline/GetJobDetails", "codepipeline/GetThirdPartyJobDetails",
+    "cognito-idp/DescribeIdentityProvider",
+    "datazone/GetConnection",
+    "directconnect/DescribeVirtualInterfaces",
+    "ebs/GetSnapshotBlock",
+    "ec2/DescribeInstanceAttribute", "ec2/GetConsoleOutput",
+    "ec2/GetVpnConnectionDeviceSampleConfiguration",
+    "ecs/DescribeTaskDefinition",
+    "elasticbeanstalk/DescribeConfigurationSettings",
+    "emr-serverless/GetDashboardForJobRun",
+    "gamelift/GetComputeAccess", "gamelift/GetInstanceAccess",
+    "kinesis-video-signaling/GetIceServerConfig",
+    "lambda/GetFunction", "lambda/GetFunctionConfiguration", "lambda/ListFunctions",
+    "lambda/ListVersionsByFunction",
+    "location/DescribeKey",
+    "managedblockchain/GetAccessor",
+    "mediapackage/DescribeChannel", "mediapackage/ListChannels",
+    "payment-cryptography/GetParametersForExport",
+    "payment-cryptography/GetParametersForImport",
+    "snowball/GetJobManifest", "snowball/GetJobUnlockCode",
+    "ssm/GetCommandInvocation", "ssm/GetParameterHistory", "ssm/ListCommandInvocations",
+}
+# Optional permissions that AWS lists for an operation but that unlock more
+# than the plain read. They are never granted.
+DROPPED_ACTIONS = {
+    "logs:Unmask",  # Reveals values hidden by log data protection.
 }
 # Names alone never grant access: these families also require every IAM mapping
 # to have explicit non-mutating annotations. Other families need individual review.
@@ -82,7 +136,7 @@ def exclusion(action, document):
 
 def operation_exclusion(identifier, permissions):
     name = identifier.split("/", 1)[1]
-    if SENSITIVE.search(name) or any(
+    if identifier in EXCLUDED_OPERATIONS or SENSITIVE.search(name) or any(
         action in EXCLUDED_ACTIONS or SENSITIVE.search(action) for action in permissions
     ):
         return "credentials_secrets_or_stateful_read"
@@ -146,39 +200,146 @@ def build_catalog(references, retrieved):
                 if identifier in operations and operations[identifier] != entry:
                     raise ValueError("Conflicting API-to-permission mappings: " + identifier)
                 operations[identifier] = entry
-    return {
+    return refilter({
         "version": 1,
         "source": SOURCE + "service-list.json",
         "retrieved_at": retrieved,
         "reference_services": len(references),
-        "services": sorted({value["service"] for value in operations.values()}),
-        "operations": dict(sorted(operations.items())),
-        "excluded": dict(sorted(excluded.items())),
-    }
+        "services": [],
+        "operations": operations,
+        "excluded": excluded,
+    })
+
+
+def excluded_path(path):
+    """The review-only exclusion list kept next to the catalog at `path`."""
+    return path.with_name(path.stem + "-excluded" + path.suffix)
+
+
+def load(text, excluded_text=None):
+    """Read a pinned catalog and its exclusion list.
+
+    `excluded_text` is the content of the `-excluded` file. A catalog written
+    before the split carries `excluded` inline and is read without one.
+    `excluded` is stored as one {"operation", "reason"} object per line, so no
+    operation name sits where secret scanners expect a credential key; in
+    memory it maps each operation to its reason."""
+    catalog = json.loads(text)
+    if excluded_text is not None:
+        if "excluded" in catalog:
+            raise ValueError("Exclusions are present in both the catalog and its -excluded file")
+        catalog["excluded"] = json.loads(excluded_text)["excluded"]
+    catalog.setdefault("excluded", {})
+    if isinstance(catalog.get("excluded"), list):
+        catalog["excluded"] = {item["operation"]: item["reason"] for item in catalog["excluded"]}
+    return catalog
+
+
+def refilter(catalog):
+    """Apply the current exclusion rules to a built or pinned catalog.
+
+    Entries only ever move from `operations` to `excluded`; nothing is added.
+    """
+    operations = {}
+    excluded = dict(catalog["excluded"])
+    for identifier, entry in catalog["operations"].items():
+        actions = [action for action in entry["actions"] if action not in DROPPED_ACTIONS]
+        reason = "missing_permission_mapping" if not actions else None
+        reason = reason or operation_exclusion(identifier, actions)
+        if reason:
+            excluded[identifier] = reason
+            continue
+        operations[identifier] = dict(entry, actions=actions)
+    return dict(
+        {key: value for key, value in catalog.items() if key != "source_sha256"},
+        services=sorted({value["service"] for value in operations.values()}),
+        operations=dict(sorted(operations.items())),
+        excluded=dict(sorted(excluded.items())),
+    )
+
+
+def encode(catalog):
+    """Serialize a catalog as the pair (embedded catalog, exclusion list).
+
+    Only the first is compiled into the binary; `excluded` goes to the second."""
+    embedded = {key: value for key, value in catalog.items() if key != "excluded"}
+    return encode_document(embedded), encode_document({"excluded": catalog.get("excluded", {})})
+
+
+def encode_document(catalog):
+    """Serialize with one operation or exclusion per line, so a change to any
+    single entry shows up as a one-line diff."""
+    compact = {"sort_keys": True, "separators": (",", ":")}
+    parts = []
+    for key in sorted(catalog):
+        value = catalog[key]
+        if key == "excluded" and value:
+            body = ",\n".join(
+                json.dumps({"operation": name, "reason": reason}, **compact)
+                for name, reason in sorted(value.items())
+            )
+            parts.append(json.dumps(key) + ":[\n" + body + "\n]")
+        elif key == "operations" and value:
+            body = ",\n".join(
+                json.dumps(name) + ":" + json.dumps(item, **compact)
+                for name, item in sorted(value.items())
+            )
+            parts.append(json.dumps(key) + ":{\n" + body + "\n}")
+        else:
+            parts.append(json.dumps(key) + ":" + json.dumps(value, **compact))
+    return "{\n" + ",\n".join(parts) + "\n}\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=pathlib.Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output", type=pathlib.Path,
+                      help="download and write a new catalog and its -excluded file")
+    mode.add_argument("--refilter", type=pathlib.Path,
+                      help="apply current rules to a pinned catalog and its -excluded file in place")
+    mode.add_argument("--check", type=pathlib.Path,
+                      help="fail if a pinned catalog or its -excluded file differs from --refilter")
     arguments = parser.parse_args()
-    inventory, inventory_hash = download(SOURCE + "service-list.json")
+    pinned = arguments.refilter or arguments.check
+    if pinned:
+        excluded_file = excluded_path(pinned)
+        current = (pinned.read_text(), excluded_file.read_text() if excluded_file.exists() else None)
+        expected = encode(refilter(load(*current)))
+        if arguments.check:
+            for path, have, want in zip((pinned, excluded_file), current, expected):
+                if have != want:
+                    raise SystemExit(f"{path} does not match the current rules; run --refilter and review the diff")
+            checked = load(*current)
+            print(json.dumps({
+                "checked": [str(pinned), str(excluded_file)],
+                "read_operations": len(checked["operations"]),
+                "excluded_operations": len(checked["excluded"]),
+            }))
+            return
+        pinned.write_text(expected[0])
+        excluded_file.write_text(expected[1])
+        written = load(*expected)
+        print(json.dumps({
+            "read_operations": len(written["operations"]),
+            "excluded_operations": len(written["excluded"]),
+        }))
+        return
+    inventory, _ = download(SOURCE + "service-list.json")
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         fetched = list(executor.map(lambda item: download(item["url"]), inventory))
     references = {item["service"]: document for item, (document, _) in zip(inventory, fetched)}
     catalog = build_catalog(references, datetime.datetime.now(datetime.timezone.utc).isoformat())
-    catalog["source_sha256"] = {
-        "service-list": inventory_hash,
-        **{item["service"]: digest for item, (_, digest) in zip(inventory, fetched)},
-    }
-    encoded = json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n"
+    encoded, encoded_excluded = encode(catalog)
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(encoded)
+    excluded_path(arguments.output).write_text(encoded_excluded)
     print(json.dumps({
         "reference_services": len(references),
         "supported_sdk_services": len(catalog["services"]),
         "read_operations": len(catalog["operations"]),
         "excluded_operations": len(catalog["excluded"]),
         "bytes": len(encoded),
+        "excluded_bytes": len(encoded_excluded),
     }))
 
 

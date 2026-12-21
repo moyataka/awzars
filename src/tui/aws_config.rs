@@ -149,9 +149,11 @@ pub fn load_aws_integration(path_override: Option<&str>) -> AwsIntegrationData {
         Some(p) => p,
         None => return empty,
     };
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return empty,
+    let contents = match read_aws_config(&path) {
+        Ok(Some(c)) => c,
+        // Missing, unreadable or oversized: show no AWS profiles. A save
+        // reads the file again and reports the error instead of writing.
+        Ok(None) | Err(_) => return empty,
     };
 
     let all_profiles = parse_aws_config(&contents);
@@ -275,7 +277,7 @@ fn save_aws_config_with(
         let contents = current.as_deref().unwrap_or_default();
         let (output, overridden) = document::Document::parse(contents).apply(op)?;
         if current.is_some() && output != contents {
-            backup_aws_config(&path, contents, chrono::Utc::now())?;
+            backup_aws_config(&path, contents, jiff::Timestamp::now())?;
         }
         // Replace the file only if it still holds what the change was
         // applied to. Comparing contents, not the modification time, also
@@ -291,13 +293,30 @@ fn save_aws_config_with(
     Err(SaveError::Changed)
 }
 
-/// The AWS config file's contents, or `None` if it does not exist.
+/// The largest AWS config file awzars reads, the same cap as `config.toml`.
+pub(crate) const MAX_AWS_CONFIG_BYTES: u64 = 1 << 20;
+
+/// The AWS config file's contents, or `None` if it does not exist. A file
+/// larger than [`MAX_AWS_CONFIG_BYTES`] is an `InvalidData` error; at most
+/// one byte past the cap is read.
 fn read_aws_config(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut contents = String::new();
+    file.take(MAX_AWS_CONFIG_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_AWS_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("AWS config file exceeds {MAX_AWS_CONFIG_BYTES} bytes maximum"),
+        ));
     }
+    Ok(Some(contents))
 }
 
 /// How many `<config>.bak.<timestamp>` copies `save_aws_config` keeps.
@@ -306,11 +325,7 @@ const BACKUP_COUNT: usize = 10;
 /// Copy `contents` (the file as read before this save) to a new
 /// `<path>.bak.<timestamp>` named after `now`, then delete all but the
 /// newest [`BACKUP_COUNT`] backups of `path`.
-fn backup_aws_config(
-    path: &Path,
-    contents: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> std::io::Result<()> {
+fn backup_aws_config(path: &Path, contents: &str, now: jiff::Timestamp) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -320,7 +335,7 @@ fn backup_aws_config(
                 format!("{} has no usable file name", path.display()),
             )
         })?;
-    let stem = format!("{}.bak.{}", name, now.format("%Y%m%dT%H%M%S%.3fZ"));
+    let stem = format!("{}.bak.{}", name, now.strftime("%Y%m%dT%H%M%S%.3fZ"));
     let mut backup = path.with_file_name(&stem);
     let mut clash = 0;
     while std::fs::symlink_metadata(&backup).is_ok() {
