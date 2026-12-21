@@ -625,9 +625,42 @@ fn a_well_formed_binding_key_item_is_read_back_unchanged() {
     assert_eq!(stored_binding_key("work").as_deref(), Some(stored.as_str()));
 }
 
+/// The operator hint an unusable binding key gives on enrollment: why the key
+/// was refused, then what `delete-profile` resets and deletes.
+fn assert_reset_hint(error: &AwzarsError, reason: &str, context: &str) {
+    assert!(
+        matches!(error, AwzarsError::Config(message)
+            if message.contains(reason)
+                && message.contains("awzars delete-profile")
+                && message.contains("also deletes the profile")
+                && message.contains("every MCP grant")
+                && message.contains("enroll clients again")),
+        "{context}: {error:?}"
+    );
+}
+
 #[test]
 fn a_corrupt_binding_key_item_is_refused_and_never_replaced() {
     crate::storage::keyring::test_keychain::install();
+    // A grant enrolled while the key was still readable.
+    let mut profile = profile();
+    let client: McpClientName = "incident-agent".parse().unwrap();
+    let target: TargetName = "workload".parse().unwrap();
+    let (grant, secret) = McpClientGrant::enroll(
+        "work",
+        &profile,
+        &client,
+        target.clone(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    profile
+        .read_only
+        .as_mut()
+        .unwrap()
+        .insert_client(client.clone(), grant)
+        .unwrap();
+
     let wrong_length = binding_key_json(1, &[0x5a; 16], "test-config");
     let not_base64 = r#"{"version":1,"key":"not base64!","config":"test-config"}"#;
     for corrupt in [
@@ -640,31 +673,90 @@ fn a_corrupt_binding_key_item_is_refused_and_never_replaced() {
         wrong_length.as_str(),
     ] {
         store_binding_key("work", corrupt);
-        for create in [false, true] {
-            let error = binding_key_error("work", create);
-            assert!(
-                matches!(error, AwzarsError::McpAuthentication),
-                "{corrupt}: {error:?}"
-            );
-        }
+        // Authentication gives nothing away about why the key was refused.
+        let error = binding_key_error("work", false);
+        assert!(
+            matches!(error, AwzarsError::McpAuthentication),
+            "{corrupt}: {error:?}"
+        );
+        let error = profile
+            .authenticate_mcp(
+                "work",
+                &client,
+                &target,
+                ReadOnlyCapability::S3ListBuckets,
+                &secret,
+            )
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, AwzarsError::McpAuthentication),
+            "{corrupt}: {error:?}"
+        );
+        // Enrollment tells the operator what to do instead.
+        assert_reset_hint(
+            &binding_key_error("work", true),
+            "MCP enrollment key in the OS keychain can't be read",
+            corrupt,
+        );
         // Enrolling does not overwrite the unreadable item with a new key.
         assert_eq!(stored_binding_key("work").as_deref(), Some(corrupt));
     }
+
+    let error = McpClientGrant::enroll(
+        "work",
+        &profile,
+        &"other-agent".parse().unwrap(),
+        target,
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .err()
+    .unwrap();
+    assert_reset_hint(&error, "can't be read", "enroll");
+    assert_eq!(
+        stored_binding_key("work").as_deref(),
+        Some(wrong_length.as_str())
+    );
 }
 
 #[test]
 fn a_binding_key_item_with_another_version_is_refused() {
     crate::storage::keyring::test_keychain::install();
-    for version in [0, 2, u8::MAX] {
-        let stored = binding_key_json(version, &[0x5a; 32], "test-config");
+    let newer = r#"{"version":2,"key":"","config":"test-config","added":true}"#;
+    for (version, stored) in [
+        (0, binding_key_json(0, &[0x5a; 32], "test-config")),
+        (2, binding_key_json(2, &[0x5a; 32], "test-config")),
+        (255, binding_key_json(u8::MAX, &[0x5a; 32], "test-config")),
+        // A newer format with fields this version does not know.
+        (2, newer.to_string()),
+        (
+            1000,
+            r#"{"version":1000,"key":"","config":"test-config"}"#.into(),
+        ),
+    ] {
         store_binding_key("work", &stored);
-        for create in [false, true] {
-            let error = binding_key_error("work", create);
-            assert!(
-                matches!(error, AwzarsError::McpAuthentication),
-                "version {version}: {error:?}"
-            );
-        }
+        let error = binding_key_error("work", false);
+        assert!(
+            matches!(error, AwzarsError::McpAuthentication),
+            "{stored}: {error:?}"
+        );
+        let error = binding_key_error("work", true);
+        assert_reset_hint(
+            &error,
+            &format!("has format version {version}, which this awzars cannot use"),
+            &stored,
+        );
+        // The newer-version advice comes before the reset.
+        let AwzarsError::Config(message) = &error else {
+            unreachable!()
+        };
+        let advice = message
+            .find("If a newer awzars created it, use that version")
+            .unwrap_or_else(|| panic!("{message}"));
+        assert!(
+            advice < message.find("awzars delete-profile").unwrap(),
+            "{message}"
+        );
         assert_eq!(stored_binding_key("work").as_deref(), Some(stored.as_str()));
     }
 }
@@ -681,12 +773,7 @@ fn a_binding_key_from_another_config_file_is_refused_with_a_reset_hint_only_on_e
 
     // Enrollment tells the operator what to do instead.
     let error = binding_key_error("work", true);
-    assert!(
-        matches!(&error, AwzarsError::Config(message)
-            if message.contains("belongs to another config file")
-                && message.contains("awzars delete-profile")),
-        "{error:?}"
-    );
+    assert_reset_hint(&error, "belongs to another config file", "another config");
 
     let profile = profile();
     let client: McpClientName = "incident-agent".parse().unwrap();
