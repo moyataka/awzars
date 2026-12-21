@@ -18,38 +18,46 @@ the OS keyring instead of `~/.aws/credentials`.
   [configuration reference](docs/configuration.md),
   [remote Chrome](docs/remote-chrome.md),
   [restricted sessions](docs/restricted-sessions.md),
-  [headless keyring unlock](docs/headless-keyring.md)
+  [headless keyring unlock](docs/headless-keyring.md),
+  [command-line reference](docs/cli.md),
+  [comparison with other tools](docs/comparison.md)
 
 ## Why switch
 
 <!-- COMPARISON: filled from sourced research -->
 
-| | awzars | aws-azure-login | az2aws | saml2aws |
-|---|---|---|---|---|
-| Distribution | One binary. v1.0.6: 14.8 MB static musl (Linux x86_64), 11.2 MB (macOS arm64) | TODO | TODO | TODO |
-| Runtime dependencies | A local Chrome, Chromium or Edge, or a remote Chrome | TODO | TODO | TODO |
-| Sign-in | Real browser window; awzars does not fill in the form, so any MFA method Entra ID offers works | TODO | TODO | TODO |
-| AWS CLI integration | `credential_process`; the AWS CLI refreshes on demand | TODO | TODO | TODO |
-| Credential storage | OS keyring (macOS Keychain, Linux Secret Service); nothing written to `~/.aws/credentials` | TODO | TODO | TODO |
-| Unattended refresh | Headless Chrome with the saved, encrypted browser session (ChaCha20-Poly1305, key in the OS keyring) | TODO | TODO | TODO |
-| Remote browser | `CHROME_REMOTE_URL` (DevTools); `ws://` only, by flag or loopback-only profile setting | TODO | TODO | TODO |
-| Role selection | Saved role per profile; terminal picker with search when it is missing | TODO | TODO | TODO |
-| Profile lock | Optional per-profile password and AI-agent consent gate | TODO | TODO | TODO |
-| Restricted sessions | Session policy on login; fixed read-only capabilities for MCP consumers | TODO | TODO | TODO |
-| Config editor | `awzars tui` for awzars profiles and `~/.aws/config` | TODO | TODO | TODO |
-| Platforms | macOS (Apple Silicon), Linux; no Windows | TODO | TODO | TODO |
-| AWS partitions | `aws` only | TODO | TODO | TODO |
-| License | MIT | TODO | TODO | TODO |
+| | awzars | aws-azure-login | az2aws | saml2aws (AzureAD) | Leapp |
+|---|---|---|---|---|---|
+| Runtime, install | Single binary (Rust), static on Linux | Node.js v12+; npm, Docker, Snap | Node.js; npm, or binaries bundling Node; mise, Docker | Go binary; Homebrew, Chocolatey, releases | Electron desktop app + CLI |
+| Sign-in engine | Installed Chrome/Chromium/Edge over DevTools; you sign in in the window | Puppeteer with its own Chromium; fills in the form (`cli`/`gui`/`debug` modes) | `puppeteer-core` with installed Chrome/Edge/Chromium | Plain HTTP scraping, no browser | Not stated |
+| MFA | Whatever the sign-in page offers in that browser window | Code, mobile approval, number match, passwordless phone | Same as aws-azure-login plus one-time code; passkeys and device compliance need `gui` | PhoneAppOTP, PhoneAppNotification, OneWaySMS | Not stated |
+| AWS credentials kept in | OS keyring | `~/.aws/credentials` | `~/.aws/credentials`; 0600 cache in `credential_process` mode | AWS credentials file | Not stated |
+| Password stored | No; typed in the browser | No (optional env var) | No (optional env var) | Yes, OS keychain by default | Not stated |
+| `credential_process` | Yes | No (open issue #185) | Yes | Yes | Optional; needs the desktop app |
+| Session reuse | Encrypted saved cookies or persistent Chrome profile | Persistent Chromium profile ("Stay logged in") | Credential cache, used while over 11 min remain | `--cache-saml` (5 min) | Not stated |
+| Unattended refresh | Headless Chrome with the saved session, or remote Chrome | `--all-profiles --no-prompt` (cron) | `credential_process` mode never prompts | Not stated | Not stated |
+| Role chaining | Via AWS CLI `source_profile` | Not stated | Not stated | `exec --exec-profile` | Not stated |
+| IdPs | Entra ID | Entra ID | Entra ID | About 13 | 7 |
+| Platforms | Release archives for Linux x86_64 and macOS arm64; no Windows | Node.js, Docker, Snap | Linux, macOS, Windows x64 binaries | Release binaries, Homebrew, Chocolatey | Desktop app |
+| GovCloud, China | No | Yes | Yes | Not stated | Not stated |
+| Latest release | v1.0.6 (2026-12-20) | v3.6.3 (2023-12-14); npm 3.6.4 (2024-08-30) | v2.2.4 (2026-12-14) | v2.36.19 (2025-03-13) | v0.26.1 (2024-06-06) |
+| License | MIT | MIT | MIT | MIT | MPL-2.0 |
+
+As of 2026-12-21, from each project's README, source and releases:
+[aws-azure-login](https://github.com/aws-azure-login/aws-azure-login),
+[az2aws](https://github.com/kuma0128/az2aws),
+[saml2aws](https://github.com/Versent/saml2aws),
+[Leapp](https://github.com/Noovolari/leapp). Per-tool notes, issue links and
+where each fact comes from: [docs/comparison.md](docs/comparison.md).
 
 <!-- /COMPARISON -->
 
 ## Honest tradeoffs
 
-- **Younger codebase.** aws-azure-login has years of use across many tenant
-  configurations. awzars handles common federation setups, but you may hit
-  edge cases (Conditional Access policies, unusual MFA providers, unusual SAML
-  claim shapes) that the older tool already handles. If awzars fails on your
-  tenant, aws-azure-login is the fallback.
+- **Younger codebase.** aws-azure-login has been in use since 2016 across many
+  tenant configurations. awzars handles common federation setups, but you may
+  hit edge cases (Conditional Access policies, unusual SAML claim shapes). If
+  awzars fails on your tenant, try one of the other tools.
 - **No terminal-only sign-in.** The first sign-in, and any sign-in after the
   Entra ID session expires, needs a browser window you can use, local or
   remote. Headless refresh only works with a saved session.
@@ -77,15 +85,25 @@ the OS keyring instead of `~/.aws/credentials`.
   and such roles in the SAML assertion are not offered.
 - **No Node.js plugin ecosystem.** If you wrap aws-azure-login in Node.js code,
   you will have to rebuild that integration around the awzars CLI.
+- **Where other tools are stronger.** saml2aws supports about 13 IdPs and its AzureAD provider needs no
+  browser, so it runs where Chrome cannot be installed. az2aws ships Windows
+  binaries, reads aws-azure-login profile keys, and documents authenticated
+  proxies and MDM-managed browsers. Both Node tools document GovCloud and
+  China. Details in [docs/comparison.md](docs/comparison.md#where-other-tools-are-stronger).
+- **You may not need a SAML tool at all.** AWS says "AWS IAM Identity Center is
+  now the recommended solution" for Azure AD federation
+  ([AWS Security Blog](https://aws.amazon.com/blogs/security/how-to-automate-saml-federation-to-multiple-aws-accounts-from-microsoft-azure-active-directory/)).
+  With Identity Center the AWS CLI signs in with `aws sso login`; moving there
+  needs changes on the AWS side.
 
 ## Origin
 
 awzars was built by reading the
 [aws-azure-login](https://github.com/aws-azure-login/aws-azure-login) source
-(Node.js, Puppeteer) end to end with Claude Opus 4.6–4.7 and re-expressing the
-same SAML federation flow in Rust. The AuthnRequest construction, the role
-parsing and the shape of the login pipeline follow the original. Storage,
-cryptography, browser automation and the terminal UI are new code.
+(Node.js, Puppeteer) end to end and re-expressing the same SAML federation flow
+in Rust. The AuthnRequest construction, the role parsing and the shape of the
+login pipeline follow the original. Storage, cryptography, browser automation
+and the terminal UI are new code.
 
 awzars is a separate project, not a fork or a drop-in replacement;
 aws-azure-login remains the mature, widely deployed option.
@@ -360,61 +378,13 @@ its default and the commands that set it are in the
 
 ## Commands
 
-```text
-awzars configure          create or update a profile
-awzars login              sign in and store credentials
-awzars credential-process print credentials for the AWS CLI (see docs/credential-process.md)
-awzars list-roles         list the roles in your SAML assertion
-awzars tui                edit awzars and AWS profiles
-awzars clear-cache        drop stored credentials, keep the browser session (--yes to skip the prompt)
-awzars delete-profile     remove a profile and everything awzars stores for it; ~/.aws/config is not changed
-awzars set-password | unlock | lock               profile lock
-awzars read-only | read-catalog                   restricted sessions
-awzars set-mcp-access | enroll-mcp | revoke-mcp   MCP clients
-awzars completions <shell>                        shell completion script
-```
-
-Global options work on every command:
-
-| Option | Effect |
-|---|---|
-| `-p`, `--profile <name>` | awzars profile (default: `default`) |
-| `-v`, `-vv`, `-vvv` | Log level `info`, `debug`, `trace` (to stderr) |
-| `-q`, `--quiet` | Hide status text, text/table results and logs below error; overrides `-v` and `RUST_LOG`. JSON output, required prompts and the TUI still work. |
-| `--config-dir <path>` | Absolute configuration directory; overrides `AWZARS_CONFIG_DIR` |
-
-### Shell completion
-
-`awzars completions <shell>` prints a completion script for commands and
-options (not profile names) for `bash`, `zsh`, `fish`, `powershell` or
-`elvish`. Create the target directory first, and run it again after upgrading.
-
-| Shell | Install |
-|---|---|
-| fish | `awzars completions fish > ~/.config/fish/completions/awzars.fish` |
-| bash with bash-completion | `awzars completions bash > ~/.local/share/bash-completion/completions/awzars` |
-| bash without it | Add `eval "$(awzars completions bash)"` to `~/.bashrc` |
-| zsh | `awzars completions zsh > ~/.zfunc/_awzars`; in `~/.zshrc`, put `fpath=(~/.zfunc $fpath)` before `autoload -Uz compinit && compinit` |
-| PowerShell | Add `awzars completions powershell \| Out-String \| Invoke-Expression` to the file named by `$PROFILE` |
-
-### Exit codes
-
-| Code | Meaning |
-|---|---|
-| `0` | Success, or you quit a selector or the TUI |
-| `1` | I/O or JSON error |
-| `2` | Configuration error (missing profile, invalid or unparseable `config.toml`) |
-| `3` | Entra ID or SAML failure, or the requested role is not in the assertion |
-| `4` | Browser or network failure |
-| `5` | STS, keyring or cache failure, or the refresh-lock wait timed out |
-| `6` | TUI or prompt failure |
-| `7` | Profile is password-locked and not unlocked in this session |
-| `8` | AI agent detected without consent |
-| `9` | Wrong password |
-| `10` | A lock command needed a terminal on stdin |
-| `11` | Session unlock unavailable: the current boot cannot be identified |
-| `12` | MCP client authentication or authorization failed |
-| `128 + N` | Stopped by signal N (for example `130` for Ctrl-C) |
+`configure`, `login`, `credential-process`, `list-roles`, `tui`, `clear-cache`,
+`delete-profile`, the profile lock (`set-password`, `unlock`, `lock`),
+restricted sessions (`read-only`, `read-catalog`, `set-mcp-access`,
+`enroll-mcp`, `revoke-mcp`) and `completions`. Global options are `-p`/`--profile`
+(default `default`), `-v`, `-q`/`--quiet` and `--config-dir`. The
+[command-line reference](docs/cli.md) has the command list, shell completion
+setup and the exit codes.
 
 ## Troubleshooting
 
@@ -469,21 +439,15 @@ the other Chrome window and retry.
   build, `cargo deny check` and the pre-commit hooks (including Betterleaks) on
   every push and pull request to `dev` and `main`, and weekly.
 
-The threat model and accepted residual risks are in
-[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md). To report a vulnerability, follow
-[`SECURITY.md`](SECURITY.md).
+To report a vulnerability, follow [`SECURITY.md`](SECURITY.md).
 
-### AI security review
+### Security review
 
-Besides human review, the code was reviewed by Anthropic Claude Opus 4.7 (the
-primary code author), across the credential, cookie, config, browser, SAML,
-lock and AWS-config write paths, and by OpenAI GPT-5.5 through the Codex CLI as
-an independent second pass. Both checked the documented threat model and found
-no critical, high, medium or low exploitable issues. The accepted residual
-risks (M-2, L-2, L-8, L-9, L-10) and the reasons for accepting them are in
-[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md). Chromium, the rustls, ring and
-aws-lc-rs primitives and the OS keyrings are out of scope. Model review
-complements human review and formal audit; it does not replace them.
+The threat model, the review findings, their fixes and the residual risks the
+project accepts (currently M-2, L-2, L-8, L-9 and L-10) are tracked in
+[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md), with the reason for accepting each.
+Chromium, the rustls, ring and aws-lc-rs primitives and the OS keyrings are out
+of scope. This review does not replace a formal audit.
 
 ## Requirements
 
