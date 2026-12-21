@@ -280,22 +280,28 @@ awzars --profile work unlock                      # unlock for this terminal ses
 awzars --profile work unlock --allow-ai           # also let AI agents in this session use it
 awzars --profile work unlock --ttl-hours 24       # up to 24 h
 awzars --profile work unlock --ttl-hours 72 --allow-long-ttl  # up to 720 h
-awzars --profile work unlock --no-expire          # until reboot or the session ends
+awzars --profile work unlock --no-expire          # no time limit (see below)
 awzars --profile work lock                        # drop this session's unlock
 awzars --profile work set-password --remove       # remove the lock (asks for the old password)
 ```
 
 - **Password lock.** A locked profile needs an unlock in the current session.
-  `login` and `credential-process` ask for the password inline when a terminal
-  is attached; otherwise they fail with exit code 7.
+  `login`, `list-roles` and `credential-process` ask for the password on the
+  controlling terminal (`/dev/tty`) when the process has one, even if its stdin
+  and stderr are pipes, as under the AWS CLI. Without a controlling terminal
+  they fail with exit code 7. No password is asked while an AI-agent marker is
+  present.
 - **AI consent.** When the environment shows an AI agent (`CLAUDECODE`,
   `AI_AGENT`, or a variable known to the
   [`is-ai-agent`](https://crates.io/crates/is-ai-agent) crate: Codex, Cursor,
   Gemini CLI, Copilot and others), even an unlocked profile refuses until you
-  consent. `login` and `list-roles` ask y/N on each call (`--session-remember`
-  keeps the answer for the session). `credential-process` cannot ask; run
-  `unlock --allow-ai` first. For a profile without a password,
-  `allow_ai = true` (TUI toggle) consents in every session.
+  consent. `login`, `list-roles` and `credential-process` ask y/N on each call
+  when stdin and stderr are both terminals (`--session-remember` keeps the
+  answer for the session). The AWS CLI pipes stderr, so under the AWS CLI
+  there is no prompt; run `unlock --allow-ai` first. For a profile without a
+  password, `allow_ai = true` (TUI toggle) consents in every session. A y/N
+  prompt shown in a terminal the agent itself drives can be answered by the
+  agent, so it is not a human checkpoint there.
 
 An unlock is a token file valid in one scope: `AWZARS_SESSION_ID` if set,
 else the Claude Code conversation (`CLAUDE_CODE_SESSION_ID`), else the terminal
@@ -303,27 +309,42 @@ session. It is bound to the current boot (exit code 11 if the boot cannot be
 identified) and to the current password; changing or removing the password, or
 `delete-profile`, removes the profile's tokens everywhere. Tokens are kept in
 `$XDG_RUNTIME_DIR/awzars/sessions/`, or in the user cache directory when that
-variable is unset.
+variable is unset (always the case on macOS).
+
+`--no-expire` drops the time limit only. A terminal-session token stops
+applying when that terminal session ends. A token for a Claude Code
+conversation or an `AWZARS_SESSION_ID` scope is not tied to any process, so it
+lasts until reboot, `awzars lock` in that scope, or a password change.
 
 ### Hardening against AI agents in the same shell
 
 The AI-consent gate stops casual use, for example an agent started in a shell
 you unlocked earlier. It does not stop an agent that runs `unset CLAUDECODE`
-before calling `awzars`. Against that, use the agent's own permission system.
-For Claude Code, in `~/.claude/settings.json`:
+before calling `awzars`, and on a profile without a password,
+`awzars unlock --allow-ai` run with stdin that is not a terminal grants consent
+without asking. Against that, use the agent's own permission system. For
+Claude Code, in `~/.claude/settings.json`:
 
 ```json
 {
   "permissions": {
-    "deny": ["Bash(awzars credential-process *)"]
+    "deny": ["Bash(awzars *)"],
+    "ask": ["Bash(aws *)"]
   }
 }
 ```
 
-Or require approval on every call with `"ask"` instead of `"deny"`. If you use
-restricted sessions for an MCP server, also deny `Bash(awzars read-only *)`,
-`Bash(awzars enroll-mcp *)` and `Bash(awzars set-mcp-access *)`; the MCP server
-calls `read-only --client` itself.
+Denying only `Bash(awzars credential-process *)` is not enough: an `aws`
+command starts awzars as its own child process, which the rule does not see,
+and `Bash(awzars unlock *)` would stay allowed. Run awzars yourself, for
+example with Claude Code's `!` prefix. If an MCP server uses restricted
+sessions, it calls `read-only --client` itself, outside the agent's Bash tool.
+
+The password lock does not hold against a process running as your user. The
+unlock token is a plain JSON file, and the password hash (`lock_verifier`) is
+in `config.toml`, so such a process can write a token or remove the lock
+(`L-8` in `SECURITY_AUDIT.md`). The lock is a checkpoint against mistakes and
+casual use, not a boundary between processes of the same user.
 
 ## Restricted read-only sessions
 
@@ -423,9 +444,13 @@ the other Chrome window and retry.
 - AWS credentials, the cookie encryption key and the MCP enrollment key are in
   the OS keyring. A keyring read error is reported, never treated as a missing
   entry, so existing keys are not regenerated over it.
-- The saved browser session (`cookies.enc`, Microsoft and AWS sign-in domains
-  only) is encrypted with ChaCha20-Poly1305. Keys rotate every 30 days and are
-  deleted after 90.
+- The saved browser session is in `<config-dir>/chromium/<profile>/`. The
+  cookie store `cookies.enc` keeps only Microsoft and AWS sign-in cookies,
+  encrypted with ChaCha20-Poly1305; keys rotate every 30 days and are deleted
+  after 90. The first `--remember-me` sign-in also leaves a persistent Chrome
+  profile in that directory, whose own cookie database is neither encrypted by
+  awzars nor filtered by domain. `awzars delete-profile` removes the directory
+  ([forget a saved session](docs/configuration.md#forget-a-saved-browser-session)).
 - Secrets are zeroized on drop. Release builds abort on panic, so a panic hook
   restores the terminal and wipes the cookie-key cache first.
 - The password lock uses Argon2id (`m = 64 MiB`, `t = 3`, `p = 4`, pinned by a
@@ -443,11 +468,13 @@ To report a vulnerability, follow [`SECURITY.md`](SECURITY.md).
 
 ### Security review
 
-The threat model, the review findings, their fixes and the residual risks the
-project accepts (currently M-2, L-2, L-8, L-9 and L-10) are tracked in
-[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md), with the reason for accepting each.
-Chromium, the rustls, ring and aws-lc-rs primitives and the OS keyrings are out
-of scope. This review does not replace a formal audit.
+[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) records a manual review of the
+credential, cookie, config, browser, SAML, lock and AWS config paths: its
+scope, the current findings (M-2, L-2, L-8, L-9 and L-10) with the reason each
+is accepted, the controls it checked, and its caveats. Chromium runtime
+exploitation and the rustls, ring and aws-lc-rs primitives are out of its
+scope, and macOS Keychain behaviour was not smoke-tested. It does not replace
+a formal audit.
 
 ## Requirements
 

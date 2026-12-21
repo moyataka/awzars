@@ -120,12 +120,16 @@ Checked against this repository (`dev` branch, 2026-12-22).
   has no MFA-specific code.
 - Storage: AWS credentials in the OS keyring (macOS Keychain, Linux Secret
   Service); nothing is written to `~/.aws/credentials`. The password is never
-  stored. Session cookies are saved encrypted (ChaCha20-Poly1305, key in the OS
-  keyring) when "remember me" is on.
-- `credential_process`: yes (`awzars credential-process`); non-interactive,
-  reuses stored credentials until 15 minutes before expiry (half the session
-  length for sessions under 30 minutes), serializes
-  refreshes per profile with a lock file.
+  stored. With "remember me" on, the session is kept in a per-profile
+  directory: a cookie store limited to Microsoft and AWS sign-in domains,
+  encrypted with ChaCha20-Poly1305 (key in the OS keyring), and, from the first
+  sign-in, a persistent Chrome profile whose own cookies are not encrypted by
+  awzars.
+- `credential_process`: yes (`awzars credential-process`). It prompts only
+  when the profile lock needs a password (on the controlling terminal) or AI
+  consent (when stdin and stderr are terminals). It reuses stored credentials
+  until 15 minutes before expiry (half the session length for sessions under
+  30 minutes) and serializes refreshes per profile with a lock file.
 - Headless: headless Chrome with the saved session, or a remote Chrome over
   DevTools. A Chrome binary is still needed. The first sign-in, and any sign-in
   after the session expires, needs a visible browser.
