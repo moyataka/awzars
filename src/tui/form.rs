@@ -738,6 +738,23 @@ impl AwsProfileForm {
         self.source_suggestion_selected = 0;
     }
 
+    /// List every source_profile suggestion with the current value
+    /// highlighted, so opening the field shows all profiles without
+    /// clearing what is set.
+    pub fn show_all_source_suggestions(&mut self) {
+        let current = self
+            .fields
+            .get(AWS_IDX_SOURCE_PROFILE)
+            .map(|field| field.value.as_str())
+            .unwrap_or_default();
+        self.source_suggestion_selected = self
+            .aws_profile_names
+            .iter()
+            .position(|(name, _)| name == current)
+            .unwrap_or(0);
+        self.source_suggestions = self.aws_profile_names.clone();
+    }
+
     /// Accept the currently selected source_profile suggestion
     pub fn accept_source_suggestion(&mut self) {
         if let Some((name, _)) = self

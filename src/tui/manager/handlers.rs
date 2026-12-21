@@ -1050,15 +1050,17 @@ impl ConfigManager {
                 form.move_focus(1);
             }
             (_, KeyCode::Enter) => {
-                // Clear source_profile field before editing so autocomplete shows all profiles
+                // source_profile keeps its value and lists every profile,
+                // the current one highlighted, so Enter or Tab leaves it as is.
                 let is_source = form.focused_is(AWS_IDX_SOURCE_PROFILE);
                 if let Some(field) = form.focused_field_mut() {
                     field.start_edit();
-                    if is_source {
-                        field.apply(FieldOp::Clear);
-                    }
                     form.update_suggestions();
-                    form.update_source_suggestions();
+                    if is_source {
+                        form.show_all_source_suggestions();
+                    } else {
+                        form.update_source_suggestions();
+                    }
                 }
             }
             _ => {}

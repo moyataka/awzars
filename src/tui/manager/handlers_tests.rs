@@ -1343,3 +1343,41 @@ fn awzars_region_autocomplete_types_letters_and_tab_accepts() {
     press(&mut manager, KeyCode::Enter).unwrap();
     assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "us-");
 }
+
+#[test]
+fn opening_source_profile_keeps_its_value() {
+    use crate::tui::form::AWS_IDX_SOURCE_PROFILE as SOURCE;
+    let aws = format!(
+        "{SEARCH_AWS}\n[profile role-x]\nsource_profile = stage\n\
+         role_arn = arn:aws:iam::123456789012:role/X\n"
+    );
+    let (_directory, _path, mut manager) = search_manager(&aws);
+    edit_aws_field(&mut manager, "role-x", SOURCE);
+
+    // Opening the field lists every base profile with the current one
+    // highlighted; Enter (or Tab) then leaves the value as it was.
+    press(&mut manager, KeyCode::Enter).unwrap();
+    let form = manager.aws_form.as_ref().unwrap();
+    assert_eq!(form.fields[SOURCE].value, "stage");
+    assert_eq!(form.source_suggestions.len(), 5);
+    assert_eq!(
+        form.source_suggestions[form.source_suggestion_selected].0,
+        "stage"
+    );
+    press(&mut manager, KeyCode::Enter).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "stage");
+    assert!(!manager.aws_form.as_ref().unwrap().is_editing());
+    assert!(!manager.aws_form.as_ref().unwrap().is_dirty());
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Tab).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "stage");
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "stage");
+
+    // Picking another profile still works.
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Down).unwrap();
+    press(&mut manager, KeyCode::Tab).unwrap();
+    assert_eq!(aws_field(&manager, SOURCE), "PROD-b");
+}
