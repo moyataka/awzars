@@ -659,12 +659,7 @@ pub async fn execute(args: &Args) -> Result<()> {
             .interact()
             .map_err(|e| AwzarsError::Dialog(e.to_string()))?;
 
-        // Save preference to profile config
-        let mut config = Config::load()?;
-        if let Ok(p) = config.get_profile_mut(&args.profile) {
-            p.remember_me = Some(answer);
-            config.save()?;
-        }
+        save_remember_me_preference(&args.profile, answer)?;
         answer
     };
 
@@ -873,11 +868,30 @@ fn output_credentials(
 ///
 /// Best-effort: callers log and continue on failure rather than fail the
 /// whole login (credentials are already cached at this point).
+///
+/// config.toml is read and written under the config update lock and only
+/// `role_arn` changes, so a `revoke-mcp`, `configure` or TUI save running
+/// at the same moment cannot be overwritten by this one.
 fn persist_picked_role(profile_name: &str, role_arn: &str) -> Result<()> {
+    let _update_guard = super::mcp_client::management_update_guard()?;
     let mut config = Config::load()?;
     let profile = config.get_profile_mut(profile_name)?;
     profile.role_arn = Some(role_arn.to_string());
     config.save()
+}
+
+/// Save the "Stay logged in?" answer onto the profile as it is on disk now,
+/// under the config update lock, changing only `remember_me`. Edits made
+/// while the prompt was open are kept. Nothing is saved if the profile was
+/// deleted meanwhile.
+fn save_remember_me_preference(profile_name: &str, remember_me: bool) -> Result<()> {
+    let _update_guard = super::mcp_client::management_update_guard()?;
+    let mut config = Config::load()?;
+    if let Ok(profile) = config.get_profile_mut(profile_name) {
+        profile.remember_me = Some(remember_me);
+        config.save()?;
+    }
+    Ok(())
 }
 
 fn print_credentials(
@@ -1707,6 +1721,84 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn preference_and_role_saves_keep_other_edits_and_wait_for_the_update_lock() {
+        const DIRECTORY: &str = "AWZARS_LOGIN_FRESH_SAVE_TEST";
+        let Ok(directory) = std::env::var(DIRECTORY) else {
+            // The config directory override is process-wide, so the test
+            // body runs in a child process with its own directory.
+            let directory = tempfile::tempdir().unwrap();
+            // Re-runs this test binary itself, not an external program.
+            let test_binary = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
+            let output = std::process::Command::new(test_binary)
+                .args([
+                    "--exact",
+                    "cli::commands::login::tests::preference_and_role_saves_keep_other_edits_and_wait_for_the_update_lock",
+                ])
+                .env(DIRECTORY, directory.path())
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        config::set_config_dir_override(&directory).unwrap();
+        let stored = crate::config::Profile::new(crate::config::AzureConfig::new(
+            "11111111-2222-3333-4444-aaaaaaaaaaaa",
+            "https://signin.aws.amazon.com/saml",
+        ));
+        let mut config = Config::default();
+        config.set_profile("work", stored.clone());
+        config.set_profile("other", stored);
+        config.save().unwrap();
+
+        // While login prompts or signs in, MCP access is switched on, a lock
+        // is set and another profile changes.
+        let mut outside = Config::load().unwrap();
+        let work = outside.get_profile_mut("work").unwrap();
+        work.mcp_readonly_accessible = true;
+        work.lock_verifier = Some("outside".into());
+        outside.get_profile_mut("other").unwrap().region = Some("ap-south-1".into());
+        outside.save().unwrap();
+
+        save_remember_me_preference("work", true).unwrap();
+        persist_picked_role("work", "arn:aws:iam::111111111111:role/Picked").unwrap();
+        let on_disk = Config::load().unwrap();
+        let work = on_disk.get_profile("work").unwrap();
+        assert_eq!(work.remember_me, Some(true));
+        assert_eq!(
+            work.role_arn.as_deref(),
+            Some("arn:aws:iam::111111111111:role/Picked")
+        );
+        assert!(work.mcp_readonly_accessible);
+        assert_eq!(work.lock_verifier.as_deref(), Some("outside"));
+        assert_eq!(
+            on_disk.get_profile("other").unwrap().region.as_deref(),
+            Some("ap-south-1")
+        );
+
+        // A profile deleted while the prompt was open is not recreated.
+        save_remember_me_preference("deleted", false).unwrap();
+        assert!(Config::load().unwrap().get_profile("deleted").is_err());
+
+        // A concurrent holder of the update lock blocks both saves.
+        let before = std::fs::read(config::config_file().unwrap()).unwrap();
+        let guard = super::super::mcp_client::management_update_guard().unwrap();
+        assert!(save_remember_me_preference("work", false).is_err());
+        assert!(persist_picked_role("work", "arn:aws:iam::111111111111:role/Other").is_err());
+        drop(guard);
+        assert_eq!(
+            std::fs::read(config::config_file().unwrap()).unwrap(),
+            before
+        );
     }
 
     #[test]

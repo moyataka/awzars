@@ -17,6 +17,34 @@ struct StoredBindingKey {
     config: String,
 }
 
+/// Only the version of a stored binding key; other fields are ignored.
+#[derive(Deserialize)]
+struct StoredBindingKeyVersion {
+    version: u64,
+}
+
+/// What resetting an unusable binding key costs, for operator messages.
+const BINDING_KEY_RESET: &str = "`awzars delete-profile` resets it, which also deletes \
+     the profile, its saved credentials and browser session, and every MCP grant; you \
+     will need to configure, sign in and enroll clients again";
+
+/// The error for a binding key that cannot be used. Enrollment, run by the
+/// operator, says why and what to do; authentication stays opaque.
+fn unusable_binding_key(create: bool, message: impl FnOnce() -> String) -> AwzarsError {
+    if create {
+        AwzarsError::Config(message())
+    } else {
+        AwzarsError::McpAuthentication
+    }
+}
+
+fn unreadable_binding_key_message() -> String {
+    format!(
+        "This profile's MCP enrollment key in the OS keychain can't be read. If a newer \
+         awzars created it, use that version. Otherwise {BINDING_KEY_RESET}"
+    )
+}
+
 /// The config file whose grants the binding key may sign. Unit tests share
 /// one process-wide config override that other tests may set at any time,
 /// so they use a fixed name; [`check_key_owner`] is tested directly.
@@ -54,30 +82,39 @@ fn binding_key(profile_name: &str, create: bool) -> Result<Zeroizing<Vec<u8>>> {
     let entry = keyring.entry_for_field(BINDING_KEY_FIELD)?;
     let config = config_identity()?;
     if let Some(stored) = crate::storage::keyring::read_secret(&entry, "the MCP enrollment key")? {
-        let stored: StoredBindingKey =
-            serde_json::from_str(&stored).map_err(|_| AwzarsError::McpAuthentication)?;
-        let encoded = Zeroizing::new(stored.key);
-        if stored.version != 1 {
-            return Err(AwzarsError::McpAuthentication);
+        // The version is read on its own first, so an item from a newer
+        // awzars with fields this one does not know is reported as such.
+        match serde_json::from_str::<StoredBindingKeyVersion>(&stored) {
+            Ok(StoredBindingKeyVersion { version: 1 }) => {}
+            Ok(StoredBindingKeyVersion { version }) => {
+                return Err(unusable_binding_key(create, || {
+                    format!(
+                        "This profile's MCP enrollment key in the OS keychain has format \
+                         version {version}, which this awzars cannot use. If a newer awzars \
+                         created it, use that version. Otherwise {BINDING_KEY_RESET}"
+                    )
+                }));
+            }
+            Err(_) => return Err(unusable_binding_key(create, unreadable_binding_key_message)),
         }
+        let stored: StoredBindingKey = serde_json::from_str(&stored)
+            .map_err(|_| unusable_binding_key(create, unreadable_binding_key_message))?;
+        let encoded = Zeroizing::new(stored.key);
         if check_key_owner(&stored.config, &config).is_err() {
-            return Err(if create {
-                AwzarsError::Config(
+            return Err(unusable_binding_key(create, || {
+                format!(
                     "This profile's MCP enrollment key belongs to another config file; \
-                     enroll clients from that config, or run `awzars delete-profile` to reset it"
-                        .into(),
+                     enroll clients from that config. Otherwise {BINDING_KEY_RESET}"
                 )
-            } else {
-                AwzarsError::McpAuthentication
-            });
+            }));
         }
         let key = Zeroizing::new(
             BASE64
                 .decode(encoded.as_bytes())
-                .map_err(|_| AwzarsError::McpAuthentication)?,
+                .map_err(|_| unusable_binding_key(create, unreadable_binding_key_message))?,
         );
         if key.len() != 32 {
-            return Err(AwzarsError::McpAuthentication);
+            return Err(unusable_binding_key(create, unreadable_binding_key_message));
         }
         return Ok(key);
     }
@@ -121,9 +158,31 @@ pub struct McpClientGrant {
     binding: EnrollmentBinding,
 }
 
+/// The HMAC tag that binds a grant to the profile state it was enrolled for.
+///
+/// A binding read from config.toml that fails [`EnrollmentBinding::try_from`]
+/// still loads, so one hand-edited grant cannot stop the whole config file
+/// from loading. It is kept unchanged on save and never verifies; the client
+/// must be revoked and enrolled again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-struct EnrollmentBinding(String);
+#[serde(from = "StoredEnrollmentBinding", into = "String")]
+struct EnrollmentBinding {
+    tag: String,
+    usable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct StoredEnrollmentBinding(String);
+
+impl From<StoredEnrollmentBinding> for EnrollmentBinding {
+    fn from(stored: StoredEnrollmentBinding) -> Self {
+        EnrollmentBinding::try_from(stored.0.clone()).unwrap_or(Self {
+            tag: stored.0,
+            usable: false,
+        })
+    }
+}
 
 impl TryFrom<String> for EnrollmentBinding {
     type Error = String;
@@ -131,13 +190,16 @@ impl TryFrom<String> for EnrollmentBinding {
         if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("Invalid MCP enrollment binding".into());
         }
-        Ok(Self(value))
+        Ok(Self {
+            tag: value,
+            usable: true,
+        })
     }
 }
 
 impl From<EnrollmentBinding> for String {
     fn from(value: EnrollmentBinding) -> Self {
-        value.0
+        value.tag
     }
 }
 
@@ -192,14 +254,15 @@ impl EnrollmentBinding {
             capabilities,
             verifier,
         )?;
-        Ok(Self(
-            binding_mac(&key, &document)?
+        Ok(Self {
+            tag: binding_mac(&key, &document)?
                 .finalize()
                 .into_bytes()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
-        ))
+            usable: true,
+        })
     }
 
     /// Constant-time check of the binding against the current profile state.
@@ -219,7 +282,10 @@ impl EnrollmentBinding {
             &grant.capabilities,
             &grant.secret_verifier,
         )?;
-        let Some(tag) = decode_hex(&self.0) else {
+        if !self.usable {
+            return Ok(false);
+        }
+        let Some(tag) = decode_hex(&self.tag) else {
             return Ok(false);
         };
         Ok(binding_mac(&key, &document)?.verify_slice(&tag).is_ok())
