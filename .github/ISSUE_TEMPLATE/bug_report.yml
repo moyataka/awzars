@@ -14,7 +14,7 @@ body:
     attributes:
       label: awzars version
       description: Output of `awzars --version`.
-      placeholder: awzars 1.0.6
+      placeholder: awzars 1.1.0
     validations:
       required: true
   - type: dropdown

@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
+Feature release. It adds restricted read-only sessions (`read-only`, `aws-read`, `read-catalog`) with local MCP client grants, session policies for `login`, persistent AI consent, wider AI-agent detection, TUI profile search and shell completions, replaces `chrono` with `jiff`, and includes the remaining bug fixes from the development branch. The README is rewritten and the reference material moved into guides under `docs/`.
+
+### Upgrade notes
+- The profile setting `allow_insecure_remote_chrome = true` now allows `ws://` only to loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). For a `ws://` URL to another host, pass `--allow-insecure-remote-chrome` or use `wss://`.
+- `credential-process` writes `Expiration` with a `Z` suffix instead of `+00:00`. Both are RFC 3339 UTC times; check any script that compares the string literally.
+- Building from source needs Rust 1.94.1 or later.
+- If you go back to 1.0.6, any `config.toml` save it makes drops the settings it does not know, such as `read_only` targets, MCP grants and `allow_ai`. Keep a copy of `config.toml` before downgrading.
+- If you used a development build of the restricted-session features: enroll MCP clients again (grants from earlier builds use an older binding and are refused), list the allowed operations of each `aws-read` target in `aws_read_operations`, and expect session names of the form `awzars-read-only.<target>[.<client>]` in CloudTrail.
+
 ### Added
 
 - `read-only --target NAME --capability NAME` issues fresh 15-minute sessions on an existing final role, using configured targets and typed, reviewed S3 bucket-listing, EC2 instance-description or EKS cluster-description policies with explicit denials. Source credentials stay internal and final sessions are not cached as normal credentials. It refuses to print keys to a terminal unless `--show-secrets` is given, disables core dumps, and names sessions `awzars-read-only.<target>[.<client>]` for CloudTrail attribution.
@@ -208,7 +219,8 @@ Patch release for the 1.0.x line. It carries the bug fixes from the development 
 - STS `AssumeRoleWithSAML` uses the profile region (#4).
 - Chrome detection on macOS with a broken Homebrew Cask install.
 
-[Unreleased]: https://github.com/moyataka/awzars/compare/v1.0.6...dev
+[Unreleased]: https://github.com/moyataka/awzars/compare/v1.1.0...dev
+[1.1.0]: https://github.com/moyataka/awzars/compare/v1.0.6...v1.1.0
 [1.0.6]: https://github.com/moyataka/awzars/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/moyataka/awzars/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/moyataka/awzars/compare/v1.0.2...v1.0.4

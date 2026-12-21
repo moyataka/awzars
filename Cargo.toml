@@ -1,6 +1,6 @@
 [package]
 name = "awzars"
-version = "1.0.6"
+version = "1.1.0"
 edition = "2021"
 # Lowest toolchain that builds the locked dependency set: the AWS SDK crates
 # declare 1.94.1 (awzars itself needs 1.89 for File::try_lock).
