@@ -491,3 +491,134 @@ fn a_binding_covers_the_client_name_capabilities_and_secret_verifier() {
         .insert(ReadOnlyCapability::Ec2DescribeInstances);
     assert!(!widened.matches_profile("work", &client, &profile).unwrap());
 }
+
+/// Store `value` as `profile_name`'s binding-key item in this thread's test
+/// keychain, bypassing `binding_key`'s own writer.
+fn store_binding_key(profile_name: &str, value: &str) {
+    crate::storage::keyring::KeyringStorage::new(profile_name)
+        .unwrap()
+        .entry_for_field(BINDING_KEY_FIELD)
+        .unwrap()
+        .set_password(value)
+        .unwrap();
+}
+
+fn stored_binding_key(profile_name: &str) -> Option<String> {
+    crate::storage::keyring::KeyringStorage::new(profile_name)
+        .unwrap()
+        .entry_for_field(BINDING_KEY_FIELD)
+        .unwrap()
+        .get_password()
+        .ok()
+}
+
+fn binding_key_json(version: u8, key: &[u8], config: &str) -> String {
+    serde_json::to_string(&StoredBindingKey {
+        version,
+        key: BASE64.encode(key),
+        config: config.into(),
+    })
+    .unwrap()
+}
+
+fn binding_key_error(profile_name: &str, create: bool) -> AwzarsError {
+    match binding_key(profile_name, create) {
+        Ok(_) => panic!("binding_key({profile_name:?}, {create}) unexpectedly succeeded"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn a_well_formed_binding_key_item_is_read_back_unchanged() {
+    crate::storage::keyring::test_keychain::install();
+    let stored = binding_key_json(1, &[0x5a; 32], "test-config");
+    store_binding_key("work", &stored);
+    for create in [false, true] {
+        assert_eq!(*binding_key("work", create).unwrap(), vec![0x5a; 32]);
+    }
+    assert_eq!(stored_binding_key("work").as_deref(), Some(stored.as_str()));
+}
+
+#[test]
+fn a_corrupt_binding_key_item_is_refused_and_never_replaced() {
+    crate::storage::keyring::test_keychain::install();
+    let wrong_length = binding_key_json(1, &[0x5a; 16], "test-config");
+    let not_base64 = r#"{"version":1,"key":"not base64!","config":"test-config"}"#;
+    for corrupt in [
+        "not json",
+        "{}",
+        r#"{"version":1,"config":"test-config"}"#,
+        r#"{"version":"1","key":"","config":"test-config"}"#,
+        r#"{"version":1,"key":"","config":"test-config","extra":true}"#,
+        not_base64,
+        wrong_length.as_str(),
+    ] {
+        store_binding_key("work", corrupt);
+        for create in [false, true] {
+            let error = binding_key_error("work", create);
+            assert!(
+                matches!(error, AwzarsError::McpAuthentication),
+                "{corrupt}: {error:?}"
+            );
+        }
+        // Enrolling does not overwrite the unreadable item with a new key.
+        assert_eq!(stored_binding_key("work").as_deref(), Some(corrupt));
+    }
+}
+
+#[test]
+fn a_binding_key_item_with_another_version_is_refused() {
+    crate::storage::keyring::test_keychain::install();
+    for version in [0, 2, u8::MAX] {
+        let stored = binding_key_json(version, &[0x5a; 32], "test-config");
+        store_binding_key("work", &stored);
+        for create in [false, true] {
+            let error = binding_key_error("work", create);
+            assert!(
+                matches!(error, AwzarsError::McpAuthentication),
+                "version {version}: {error:?}"
+            );
+        }
+        assert_eq!(stored_binding_key("work").as_deref(), Some(stored.as_str()));
+    }
+}
+
+#[test]
+fn a_binding_key_from_another_config_file_is_refused_with_a_reset_hint_only_on_enrollment() {
+    crate::storage::keyring::test_keychain::install();
+    let stored = binding_key_json(1, &[0x5a; 32], "/elsewhere/config.toml");
+    store_binding_key("work", &stored);
+
+    // Authentication gives nothing away about why the key was refused.
+    let error = binding_key_error("work", false);
+    assert!(matches!(error, AwzarsError::McpAuthentication), "{error:?}");
+
+    // Enrollment tells the operator what to do instead.
+    let error = binding_key_error("work", true);
+    assert!(
+        matches!(&error, AwzarsError::Config(message)
+            if message.contains("belongs to another config file")
+                && message.contains("awzars delete-profile")),
+        "{error:?}"
+    );
+
+    let profile = profile();
+    let client: McpClientName = "incident-agent".parse().unwrap();
+    let error = McpClientGrant::enroll(
+        "work",
+        &profile,
+        &client,
+        "workload".parse().unwrap(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, AwzarsError::Config(message) if message.contains("another config file")),
+        "{error:?}"
+    );
+    assert_eq!(stored_binding_key("work").as_deref(), Some(stored.as_str()));
+
+    // Other profiles have their own key and are unaffected.
+    assert_eq!(binding_key("other-profile", true).unwrap().len(), 32);
+}
