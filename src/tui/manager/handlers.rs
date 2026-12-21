@@ -12,7 +12,7 @@ use crate::tui::aws_config::{
     AwsProfileOp, SaveError,
 };
 use crate::tui::form::{AwsProfileForm, ProfileForm, AWS_IDX_SOURCE_PROFILE};
-use crate::tui::form_ops::{key_to_field_op, move_index, FieldOp};
+use crate::tui::form_ops::{key_to_field_op, FieldOp};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[cfg(test)]
@@ -45,11 +45,16 @@ impl ConfigManager {
 
     pub(super) fn handle_browse(&mut self, mods: KeyModifiers, code: KeyCode) -> Result<()> {
         match (mods, code) {
+            // With a filter on, the first Esc clears it; the next one quits.
+            (_, KeyCode::Esc) if !self.active_query().value.is_empty() => {
+                self.clear_search();
+            }
             (KeyModifiers::CONTROL, KeyCode::Char('c'))
             | (_, KeyCode::Char('q'))
             | (_, KeyCode::Esc) => {
                 return Err(AwzarsError::UserQuit);
             }
+            (_, KeyCode::Char('/')) => self.start_search(),
             (_, KeyCode::Char('?')) => {
                 self.show_help = true;
             }
@@ -108,30 +113,6 @@ impl ConfigManager {
         }
     }
 
-    // ---- Selection movement ----
-
-    pub(super) fn move_awzars_selection(&mut self, delta: i32) {
-        let len = self.profile_names.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.awzars_list_state.selected().unwrap_or(0);
-        let new = move_index(current, delta, len);
-        self.awzars_list_state.select(Some(new));
-        self.awzars_selected = new;
-    }
-
-    pub(super) fn move_aws_selection(&mut self, delta: i32) {
-        let len = self.aws_profiles.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.aws_list_state.selected().unwrap_or(0);
-        let new = move_index(current, delta, len);
-        self.aws_list_state.select(Some(new));
-        self.aws_selected = new;
-    }
-
     // ---- Awzars CRUD ----
 
     fn start_add_awzars(&mut self) {
@@ -144,7 +125,7 @@ impl ConfigManager {
     }
 
     fn start_clone_awzars(&mut self) {
-        let name = match self.profile_names.get(self.awzars_selected) {
+        let name = match self.selected_awzars_name() {
             Some(n) => n.clone(),
             None => {
                 self.status = Some((StatusLevel::Warning, "No profile selected to clone".into()));
@@ -170,10 +151,10 @@ impl ConfigManager {
     }
 
     fn start_edit_awzars(&mut self) {
-        if let Some(name) = self.profile_names.get(self.awzars_selected) {
-            if let Ok(profile) = self.config.get_profile(name) {
+        if let Some(name) = self.selected_awzars_name().cloned() {
+            if let Ok(profile) = self.config.get_profile(&name) {
                 self.mode = Mode::EditAwzars;
-                self.form = Some(ProfileForm::from_profile(name, profile));
+                self.form = Some(ProfileForm::from_profile(&name, profile));
                 self.status = Some((
                     StatusLevel::Info,
                     "Edit awzars profile — Ctrl+S save, Esc cancel".into(),
@@ -183,7 +164,7 @@ impl ConfigManager {
     }
 
     fn start_delete_awzars(&mut self) {
-        if let Some(name) = self.profile_names.get(self.awzars_selected).cloned() {
+        if let Some(name) = self.selected_awzars_name().cloned() {
             self.mode = Mode::DeleteConfirm {
                 target: name,
                 is_awzars: true,
@@ -334,6 +315,7 @@ impl ConfigManager {
                         ),
                     ))
                 };
+                self.note_hidden_by_filter(&name, Tab::Awzars);
                 // Brand-new profile? Offer a password lock now so the user
                 // doesn't have to remember to run `awzars set-password` later.
                 self.mode = if was_add {
@@ -362,15 +344,14 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// Rebuild the list after a save and select `focus_name`; if the
+    /// filter hides it, keep the profile that was selected before.
     fn refresh_awzars_list(&mut self, focus_name: &str) {
+        let previous = self.selected_awzars_name().cloned();
         self.profile_names = self.config.profiles.keys().cloned().collect();
         self.profile_names.sort();
-        self.awzars_selected = self
-            .profile_names
-            .iter()
-            .position(|n| n == focus_name)
-            .unwrap_or(0);
-        self.awzars_list_state.select(Some(self.awzars_selected));
+        self.awzars_selected = 0;
+        self.focus_awzars(&[Some(focus_name.to_string()), previous]);
     }
 
     // ---- AWS CRUD ----
@@ -386,7 +367,7 @@ impl ConfigManager {
     }
 
     fn start_edit_aws(&mut self) {
-        if let Some(entry) = self.aws_profiles.get(self.aws_selected).cloned() {
+        if let Some(entry) = self.selected_aws_entry().cloned() {
             let profiles = self.profile_names.clone();
             let aws_names = self
                 .aws_profiles
@@ -404,7 +385,7 @@ impl ConfigManager {
     }
 
     fn start_delete_aws(&mut self) {
-        if let Some(entry) = self.aws_profiles.get(self.aws_selected).cloned() {
+        if let Some(entry) = self.selected_aws_entry().cloned() {
             if !entry.uses_awzars {
                 self.status = Some((
                     StatusLevel::Warning,
@@ -453,30 +434,33 @@ impl ConfigManager {
             &result,
             format!("AWS profile '{}' saved", saved_name),
         ));
+        if result.is_ok() {
+            self.note_hidden_by_filter(&saved_name, Tab::AwsConfig);
+        }
     }
 
     fn selected_aws_name(&self) -> String {
-        self.aws_profiles
-            .get(self.aws_selected)
+        self.selected_aws_entry()
             .map(|entry| entry.name.clone())
             .unwrap_or_default()
     }
 
+    /// Reload the AWS list and select `focus_name`; if the filter hides it,
+    /// keep the profile that was selected before.
     fn refresh_aws_list(&mut self, focus_name: &str) {
+        let previous = self.selected_aws_entry().map(|entry| entry.name.clone());
         self.aws_data = load_aws_integration(self.config.aws_config_path.as_deref());
         self.aws_profiles = self.aws_data.all_profiles.clone();
-        self.aws_selected = self
-            .aws_profiles
-            .iter()
-            .position(|p| p.name == focus_name)
-            .unwrap_or(0);
-        self.aws_list_state.select(Some(self.aws_selected));
+        self.aws_selected = 0;
+        self.focus_aws(&[Some(focus_name.to_string()), previous]);
     }
 
     // ---- Link picker ----
 
     fn start_link_picker(&mut self) {
-        if !self.profile_names.is_empty() {
+        if self.selected_aws_entry().is_none() {
+            self.status = Some((StatusLevel::Warning, "No AWS profile selected".into()));
+        } else if !self.profile_names.is_empty() {
             self.mode = Mode::LinkPicker;
             self.link_picker_selected = 0;
             self.link_picker_state.select(Some(0));
@@ -515,7 +499,7 @@ impl ConfigManager {
     }
 
     fn apply_link(&mut self) {
-        let aws_entry = match self.aws_profiles.get(self.aws_selected) {
+        let aws_entry = match self.selected_aws_entry() {
             Some(e) => e.clone(),
             None => return,
         };
@@ -634,12 +618,9 @@ impl ConfigManager {
                             }
                             self.profile_names = self.config.profiles.keys().cloned().collect();
                             self.profile_names.sort();
-                            if self.awzars_selected >= self.profile_names.len()
-                                && !self.profile_names.is_empty()
-                            {
-                                self.awzars_selected = self.profile_names.len() - 1;
-                            }
-                            self.awzars_list_state.select(Some(self.awzars_selected));
+                            // The row stays put, so the next profile moves
+                            // up into it (or the last row is selected).
+                            self.focus_awzars(&[]);
 
                             let orphans = report.orphaned_aws_profiles;
                             let warnings = report.warnings;
@@ -706,10 +687,7 @@ impl ConfigManager {
     fn refresh_aws_list_after_delete(&mut self) {
         self.aws_data = load_aws_integration(self.config.aws_config_path.as_deref());
         self.aws_profiles = self.aws_data.all_profiles.clone();
-        if self.aws_selected >= self.aws_profiles.len() && !self.aws_profiles.is_empty() {
-            self.aws_selected = self.aws_profiles.len() - 1;
-        }
-        self.aws_list_state.select(Some(self.aws_selected));
+        self.focus_aws(&[]);
     }
 
     pub(super) fn handle_unsaved_confirm(&mut self, code: KeyCode, is_awzars: bool) -> Result<()> {

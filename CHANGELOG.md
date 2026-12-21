@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `awzars completions <shell>` prints a completion script for bash, zsh, fish or PowerShell. The README shows how to install it for each shell (#120).
 - The AI-consent gate also recognises Codex, Cursor, Gemini CLI, Copilot and other coding agents, from the environment variables listed by the [`is-ai-agent`](https://crates.io/crates/is-ai-agent) crate (pinned at 0.10.0). Only the environment is read, and refusals name the variable, never its value. A profile with its own `lock_ai_markers` list still checks only that list.
 - The profile setting `allow_ai` (a TUI toggle) gives persistent AI consent across terminal sessions to profiles without a password lock, and is ignored while one is set. The TUI will not switch it on while it runs under an AI agent. It is turned off when a password lock is set or removed, when the TUI clones the profile, and when `configure` or the TUI changes its tenant, app or role. `login --azure-tenant`, `--azure-app` or `--role-arn` asks for consent again instead of using it.
+- The TUI config manager can search profiles: `/` filters the current tab's list to names containing the typed text, case-insensitively. `Enter` keeps the filter while you edit, delete, clone or link from the filtered list, and `Esc` clears it. The list title shows the filter and how many profiles match.
 
 ### Changed
 - `Cargo.toml` declares `rust-version = "1.94.1"`, the lowest toolchain that builds the locked dependency set (#165).
