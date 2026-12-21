@@ -121,7 +121,21 @@ fn revoke_client(profile: &mut Profile, client: &McpClientName) -> Result<()> {
 }
 
 fn authorize_management(profile_name: &str, profile: &Profile) -> Result<()> {
-    if !std::io::stdin().is_terminal() || !lock::tty_available() {
+    authorize_management_from(
+        profile_name,
+        profile,
+        std::io::stdin().is_terminal() && lock::tty_available(),
+    )
+}
+
+/// [`authorize_management`] with the terminal check already made:
+/// `interactive` is whether stdin is a terminal and `/dev/tty` opens.
+fn authorize_management_from(
+    profile_name: &str,
+    profile: &Profile,
+    interactive: bool,
+) -> Result<()> {
+    if !interactive {
         return Err(AwzarsError::LockRequiresTty);
     }
     if let Some(marker) = lock::detect_ai_context(profile) {
@@ -415,6 +429,245 @@ mod tests {
         // A terminal is a character device, as /dev/null is.
         let device = std::fs::File::open("/dev/null").unwrap();
         assert!(!is_pipe_or_socket(device.as_fd()));
+    }
+
+    fn bare_profile() -> Profile {
+        Profile::new(crate::config::AzureConfig::new(
+            "tenant",
+            "https://signin.aws.amazon.com/saml",
+        ))
+    }
+
+    #[test]
+    fn management_without_a_terminal_is_refused_before_any_prompt() {
+        let mut profile = bare_profile();
+        assert!(matches!(
+            authorize_management_from("work", &profile, false),
+            Err(AwzarsError::LockRequiresTty)
+        ));
+        // Also ahead of the AI check and the password prompt.
+        profile.lock_verifier = Some("test-lock-verifier".into());
+        profile.lock_ai_markers = Some(vec!["PATH".into()]);
+        assert!(matches!(
+            authorize_management_from("work", &profile, false),
+            Err(AwzarsError::LockRequiresTty)
+        ));
+    }
+
+    #[test]
+    fn management_from_an_ai_session_is_refused_before_any_prompt() {
+        // `PATH` is set in every test environment, so a profile that lists
+        // it as its AI marker always sees an AI session, without the test
+        // changing the process environment.
+        let mut profile = bare_profile();
+        profile.lock_ai_markers = Some(vec!["PATH".into()]);
+        for verifier in [None, Some("test-lock-verifier".to_string())] {
+            profile.lock_verifier = verifier;
+            match authorize_management_from("work", &profile, true) {
+                Err(AwzarsError::AiContextBlocked {
+                    profile,
+                    marker,
+                    hint,
+                }) => {
+                    assert_eq!(profile, "work");
+                    assert_eq!(marker, "PATH");
+                    assert!(hint.contains("your own terminal"), "{hint}");
+                }
+                other => panic!("expected AiContextBlocked, got {other:?}"),
+            }
+        }
+    }
+
+    fn destination_error(path: Option<&Path>, stdout: bool) -> String {
+        match SecretDestination::from_options(path, stdout) {
+            Ok(_) => panic!("{path:?}, stdout {stdout}: destination unexpectedly accepted"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_secret_destination_needs_exactly_one_private_choice() {
+        let directory = tempfile::tempdir().unwrap();
+        let new_file = directory.path().join("client.secret");
+        for (path, stdout) in [(None, false), (Some(new_file.as_path()), true)] {
+            let error = destination_error(path, stdout);
+            assert!(
+                error.contains("Choose --secret-file or --secret-stdout"),
+                "{error}"
+            );
+        }
+        let error = destination_error(Some(Path::new("client.secret")), false);
+        assert!(error.contains("absolute path"), "{error}");
+        let error = destination_error(Some(directory.path()), false);
+        assert!(error.contains("already exists"), "{error}");
+        let existing = directory.path().join("existing.secret");
+        std::fs::write(&existing, "").unwrap();
+        let error = destination_error(Some(&existing), false);
+        assert!(error.contains("already exists"), "{error}");
+
+        match SecretDestination::from_options(Some(&new_file), false) {
+            Ok(SecretDestination::File(path)) => assert_eq!(path, new_file),
+            Ok(SecretDestination::CapturedStdout) => panic!("chose stdout for a file"),
+            Err(error) => panic!("{error}"),
+        }
+        assert!(!new_file.exists(), "choosing a destination writes nothing");
+    }
+
+    /// Accepts `accepted` bytes, then fails every write; `flush` fails when
+    /// `fail_flush` is set.
+    struct FailingOutput {
+        accepted: usize,
+        fail_flush: bool,
+        written: Vec<u8>,
+    }
+
+    impl Write for FailingOutput {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let room = self.accepted.saturating_sub(self.written.len());
+            if room == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            let taken = room.min(data.len());
+            self.written.extend_from_slice(&data[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_secret_delivery_says_to_revoke_and_never_echoes_the_secret() {
+        let secret = McpSecret::generate().unwrap();
+        for (accepted, fail_flush) in [(0, false), (5, false), (usize::MAX, true)] {
+            let output = FailingOutput {
+                accepted,
+                fail_flush,
+                written: Vec::new(),
+            };
+            let error = write_registration_secret(&secret, output)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Revoke this client"), "{error}");
+            assert!(
+                !error.contains(secret.expose()),
+                "the error leaks the secret"
+            );
+        }
+
+        let mut delivered = Vec::new();
+        write_registration_secret(&secret, &mut delivered).unwrap();
+        assert_eq!(delivered, format!("{}\n", secret.expose()).into_bytes());
+    }
+
+    /// Runs `execute` against a scratch config directory in a child test
+    /// process (the config-dir override is process-wide) with stdin on
+    /// /dev/null, so there is never a terminal to prompt on.
+    #[test]
+    fn management_commands_refuse_before_changing_the_config() {
+        use clap::Parser;
+        const DIRECTORY: &str = "AWZARS_MCP_MANAGEMENT_TEST";
+        let Ok(directory) = std::env::var(DIRECTORY) else {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::commands::mcp_client::tests::management_commands_refuse_before_changing_the_config",
+                ])
+                .env(DIRECTORY, directory.path())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the child ran no test"
+            );
+            return;
+        };
+        crate::config::set_config_dir_override(&directory).unwrap();
+        let mut profile = bare_profile();
+        profile.read_only = Some(
+            toml::from_str(
+                r#"
+            [targets.workload]
+            role_arn = "arn:aws:iam::111111111111:role/Workload"
+            region = "ap-southeast-1"
+            capabilities = ["s3-list-buckets"]
+        "#,
+            )
+            .unwrap(),
+        );
+        let mut config = Config::default();
+        config.set_profile("work", profile);
+        config.save().unwrap();
+        let config_file = crate::config::config_file().unwrap();
+        let before = std::fs::read(&config_file).unwrap();
+
+        let secrets = tempfile::tempdir().unwrap();
+        let secret_file = secrets.path().join("client.secret");
+        let secret_file = secret_file.to_str().unwrap();
+        let run = |command: &[&str]| {
+            let args = Args::try_parse_from(
+                ["awzars", "--profile", "work"]
+                    .into_iter()
+                    .chain(command.iter().copied()),
+            )
+            .unwrap();
+            let result = execute(&args);
+            assert_eq!(
+                std::fs::read(&config_file).unwrap(),
+                before,
+                "{command:?} changed config.toml"
+            );
+            assert!(
+                !std::path::Path::new(secret_file).exists(),
+                "{command:?} wrote a secret"
+            );
+            result.unwrap_err()
+        };
+        let enroll = [
+            "enroll-mcp",
+            "--client",
+            "incident-agent",
+            "--target",
+            "workload",
+            "--capability",
+            "s3-list-buckets",
+        ];
+
+        // The secret destination is checked first, even for a disabled profile.
+        let relative = [&enroll[..], &["--secret-file", "client.secret"]].concat();
+        let error = run(&relative).to_string();
+        assert!(error.contains("absolute path"), "{error}");
+
+        // MCP access is off for this profile: refused before any prompt.
+        let to_file = [&enroll[..], &["--secret-file", secret_file]].concat();
+        let error = run(&to_file);
+        assert!(matches!(error, AwzarsError::McpAuthentication), "{error:?}");
+
+        for command in [
+            &["set-mcp-access", "--enabled", "true"][..],
+            &["revoke-mcp", "--client", "incident-agent"],
+        ] {
+            let error = run(command);
+            assert!(
+                matches!(error, AwzarsError::LockRequiresTty),
+                "{command:?}: {error:?}"
+            );
+        }
+
+        let error = run(&["tui"]).to_string();
+        assert!(error.contains("Invalid command"), "{error}");
     }
 
     #[test]
