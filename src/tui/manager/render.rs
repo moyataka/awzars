@@ -839,7 +839,7 @@ impl ConfigManager {
             Line::from("    Tab / 1 / 2    Switch tabs"),
             Line::from("    ↑/k  ↓/j        Navigate list"),
             Line::from("    /               Search profile names (Enter keep, Esc clear)"),
-            Line::from("    q / Esc         Quit (Esc clears a filter first)"),
+            Line::from("    q / Ctrl+C      Quit (Esc does not quit)"),
             Line::from(""),
             Line::from(Span::styled(
                 "  Tab 1 — awzars Profiles:",

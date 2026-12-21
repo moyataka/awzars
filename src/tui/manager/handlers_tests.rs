@@ -897,16 +897,38 @@ fn esc_clears_the_filter_and_keeps_the_selected_profile() {
     assert_eq!(selected_awzars(&manager), Some("omega-prod"));
     assert_eq!(manager.awzars_list_state.selected(), Some(4));
 
-    // After Enter the filter stays; in Browse the first Esc clears it and
-    // only the next one quits.
+    // After Enter the filter stays; in Browse Esc clears it.
     search(&mut manager, "beta");
     press(&mut manager, KeyCode::Enter).unwrap();
     assert_eq!(visible_awzars(&manager), ["beta-prod"]);
     press(&mut manager, KeyCode::Esc).unwrap();
     assert_eq!(visible_awzars(&manager).len(), 5);
     assert_eq!(selected_awzars(&manager), Some("beta-prod"));
+}
+
+#[test]
+fn esc_in_browse_never_quits_and_q_does() {
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    // Leaving a form with Esc and pressing it once more stays in the TUI.
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    for tab in ['1', '2'] {
+        press(&mut manager, KeyCode::Char(tab)).unwrap();
+        press(&mut manager, KeyCode::Esc).unwrap();
+        press(&mut manager, KeyCode::Esc).unwrap();
+        assert_eq!(manager.mode, Mode::Browse);
+        assert_eq!(
+            manager.status,
+            Some((StatusLevel::Info, "Press q to quit".to_string()))
+        );
+    }
     assert!(matches!(
-        press(&mut manager, KeyCode::Esc),
+        manager.handle_key(KeyModifiers::CONTROL, KeyCode::Char('c')),
+        Err(AwzarsError::UserQuit)
+    ));
+    assert!(matches!(
+        press(&mut manager, KeyCode::Char('q')),
         Err(AwzarsError::UserQuit)
     ));
 }

@@ -45,13 +45,15 @@ impl ConfigManager {
 
     pub(super) fn handle_browse(&mut self, mods: KeyModifiers, code: KeyCode) -> Result<()> {
         match (mods, code) {
-            // With a filter on, the first Esc clears it; the next one quits.
+            // Esc never quits, so pressing it once too often after leaving a
+            // form does not close the TUI. It clears an active filter.
             (_, KeyCode::Esc) if !self.active_query().value.is_empty() => {
                 self.clear_search();
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('c'))
-            | (_, KeyCode::Char('q'))
-            | (_, KeyCode::Esc) => {
+            (_, KeyCode::Esc) => {
+                self.status = Some((StatusLevel::Info, "Press q to quit".into()));
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('c')) | (_, KeyCode::Char('q')) => {
                 return Err(AwzarsError::UserQuit);
             }
             (_, KeyCode::Char('/')) => self.start_search(),

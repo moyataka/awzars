@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Opening the Source Profile field in the TUI no longer clears it, so pressing Enter twice no longer replaced it with the first profile in the list. The field keeps its value and lists every profile with the current one highlighted.
 - TUI form fields draw the text cursor where `←`/`→`/`Home`/`End` put it, instead of always at the end of the value.
 - Choosing save at the TUI's "Unsaved changes" prompt when the form doesn't validate now returns to the form with the error shown, instead of leaving the prompt stuck on screen.
+- `Esc` in the TUI's profile lists no longer quits, so pressing it once more after leaving a form keeps the TUI open; the status line says to press `q`. `q` and `Ctrl+C` still quit.
 - `enroll-mcp --secret-file` refuses a directory that is a symlink or writable by group or others. The config update lock refuses anything but a regular file, never follows a symlink and is tightened to 0600; the TUI profile save takes it too (#164).
 - `~/.aws/config` is read only up to 1 MiB, like `config.toml`. A larger file shows no AWS profiles and a save refuses instead of rewriting it.
 - A decrypt that misses the cookie keystore cache reads the keychain in turn with encrypt, and a cached keystore without the needed key is refreshed (#158).
