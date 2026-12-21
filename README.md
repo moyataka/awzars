@@ -40,7 +40,7 @@ the OS keyring instead of `~/.aws/credentials`.
 | IdPs | Entra ID | Entra ID | Entra ID | About 13 | 7 |
 | Platforms | Release archives for Linux x86_64 and macOS arm64; no Windows | Node.js, Docker, Snap | Linux, macOS, Windows x64 binaries | Release binaries, Homebrew, Chocolatey | Desktop app |
 | GovCloud, China | No | Yes | Yes | Not stated | Not stated |
-| Latest release | v1.0.6 (2026-12-20) | v3.6.3 (2023-12-14); npm 3.6.4 (2024-08-30) | v2.2.4 (2026-12-14) | v2.36.19 (2025-03-13) | v0.26.1 (2024-06-06) |
+| Latest release | v1.1.0 (2026-12-22) | v3.6.3 (2023-12-14); npm 3.6.4 (2024-08-30) | v2.2.4 (2026-12-14) | v2.36.19 (2025-03-13) | v0.26.1 (2024-06-06) |
 | License | MIT | MIT | MIT | MIT | MPL-2.0 |
 
 As of 2026-12-21, from each project's README, source and releases:
