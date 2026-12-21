@@ -299,8 +299,10 @@ prompt. awzars keeps its normal internal source-credential cache and refresh.
 awzars checks eligibility and scope before using source credentials, and checks
 the saved authorization again right before printing credentials. Failed
 authorization exits with code 12, prints no credentials and never falls back to
-unrestricted access. Output is capped at 16 KiB, and tracing and core dumps are
-disabled for these subprocesses.
+unrestricted access. Output is capped at 16 KiB. `read-only --client` and
+`enroll-mcp` turn logging off. Every `read-only` call and `enroll-mcp` set the
+core-file size limit to zero. On Linux they also mark the process
+non-dumpable (`PR_SET_DUMPABLE`); on macOS only the core-file limit is set.
 
 ### Pause and revoke
 

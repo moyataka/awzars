@@ -43,8 +43,11 @@ They map to awzars like this:
 first `awzars login` asks you to pick one and saves it.
 
 aws-azure-login's environment variables (`AZURE_TENANT_ID`,
-`AZURE_APP_ID_URI`, `AZURE_DEFAULT_*`) are not read by awzars. It reads
-`AWZARS_AZURE_TENANT_ID` and `AWZARS_AZURE_APP_ID_URI` instead.
+`AZURE_APP_ID_URI`, `AZURE_DEFAULT_*`) are not read by awzars. Put the tenant
+and app in the awzars profile. `AWZARS_AZURE_TENANT_ID` and
+`AWZARS_AZURE_APP_ID_URI` exist, but they act as `--azure-tenant` and
+`--azure-app`: every `login` then signs in fresh and stores nothing. Do not
+export them permanently.
 
 ## 2. Create the awzars profile
 

@@ -134,8 +134,8 @@ and is dropped on the next save.
 | `allow_insecure_remote_chrome` | bool | unset (`false`) | TUI | Used by `credential-process` only: accept a `ws://` `CHROME_REMOTE_URL` to a loopback host. See [Remote Chrome](remote-chrome.md). |
 | `allow_ai` | bool | `false` | TUI | Persistent AI-agent consent for a profile without a password lock. Left out of the file while `false`. See [allow_ai](#allow_ai). |
 | `lock_verifier` | string | unset | `set-password` | Argon2id hash of the profile password. Present means the profile is password-locked. Do not edit by hand. |
-| `lock_ttl_hours` | integer | unset (8) | hand edit | Default lifetime of an unlock token for this profile. Values above 720 are clamped to 720. `unlock --ttl-hours` overrides it. |
-| `lock_ai_markers` | list of strings | unset | hand edit | Environment variable names that mark an AI agent. Replaces the built-in detection. `[]` turns AI detection off for this profile. |
+| `lock_ttl_hours` | integer | unset (8) | hand edit | Default lifetime of an unlock token for this profile, in hours. `0` means unlocks never expire (like `unlock --no-expire`). Values above 720 are clamped to 720. `unlock --ttl-hours` overrides it. `set-password --remove` deletes it. |
+| `lock_ai_markers` | list of strings | unset | hand edit | Environment variable names that mark an AI agent. Replaces the built-in detection. `[]` turns AI detection off for this profile. `set-password --remove` deletes it. |
 | `mcp_readonly_accessible` | bool | `false` | `set-mcp-access` | Allows MCP client enrollment and restricted issuance for this profile. Left out of the file while `false`. |
 | `read_only` | table | unset | hand edit, `enroll-mcp` | Targets and MCP client grants for restricted sessions. See [read_only](#read_only). |
 | `principal_arn` | string | unset | none | Not read by this version. The SAML provider ARN is taken from the assertion. |
@@ -162,8 +162,12 @@ profile 'work': app_id_uri in config.toml is not valid: ... Fix it with `awzars 
 `aws-us-gov` are rejected by `configure`, `--role-arn`, the TUI, and by `login`
 and `credential-process` when they read one from the file.
 
-`AWZARS_AZURE_TENANT_ID` and `AWZARS_AZURE_APP_ID_URI` supply defaults for
-`--azure-tenant` and `--azure-app` in `login` and `configure`. The Azure SDK
+`AWZARS_AZURE_TENANT_ID` and `AWZARS_AZURE_APP_ID_URI` are read as
+`--azure-tenant` and `--azure-app` for `login` and `configure`. They are not
+fallbacks: while either is set, every `login` counts as overriding the profile.
+It signs in fresh each time, stores no credentials, does not save a picked
+role and ignores `allow_ai = true`. `credential-process` does not read them.
+Use them for one-off commands, not as permanent exports. The Azure SDK
 variables `AZURE_TENANT_ID` and `AZURE_APP_ID_URI` are ignored.
 
 ### `remember_me`
@@ -180,6 +184,25 @@ cookies to `cookies.enc`. If you plan to use `credential-process`, answer Yes,
 or leave the key unset. An explicit `remember_me = false` with no saved
 `cookies.enc` makes headless refreshes fail before Chrome starts; see
 [credential-process](credential-process.md#headless-refresh).
+
+Turning `remember_me` off does not delete anything. A `cookies.enc` that
+exists is still injected into every local sign-in; it is only no longer
+updated.
+
+### Forget a saved browser session
+
+The saved session lives in `<config-dir>/chromium/<profile>/`:
+
+- `cookies.enc`, the encrypted cookie store, limited to Microsoft and AWS
+  sign-in domains.
+- The rest of the directory is a Chrome profile. Chrome uses it on the first
+  `--remember-me` sign-in, before a `cookies.enc` exists. Its own cookie
+  database is not encrypted by awzars and not filtered by domain.
+
+`awzars clear-cache` keeps both. To forget the session, set
+`remember_me = false` and delete the directory, or run `awzars delete-profile`,
+which removes the directory together with the profile, its credentials and
+its keys.
 
 ### `allow_ai`
 
@@ -235,9 +258,9 @@ profile's password, also invalidates the grant.
 | Variable | Effect |
 |---|---|
 | `AWZARS_CONFIG_DIR` | Configuration directory, unless `--config-dir` is given. |
-| `AWZARS_AZURE_TENANT_ID`, `AWZARS_AZURE_APP_ID_URI` | Defaults for `--azure-tenant` and `--azure-app` (`login`, `configure`). |
+| `AWZARS_AZURE_TENANT_ID`, `AWZARS_AZURE_APP_ID_URI` | Read as `--azure-tenant` and `--azure-app` (`login`, `configure`); every `login` then skips stored credentials. See [`azure` table](#azure-table). |
 | `AWZARS_REFRESH_LOCK_TIMEOUT_SECS` | Seconds to wait for another process's refresh of the same profile. Default 60. |
-| `AWZARS_SESSION_ID` | Explicit scope for session unlock tokens, instead of the terminal session. |
+| `AWZARS_SESSION_ID` | Explicit scope for session unlock tokens, instead of the Claude Code conversation or the terminal session. |
 | `CHROME` | Path to the Chrome, Chromium or Edge binary. On macOS, a path to a `.app` bundle is resolved to the binary inside it. |
 | `CHROME_REMOTE_URL` | DevTools WebSocket URL of a remote Chrome. See [Remote Chrome](remote-chrome.md). |
 | `AWS_CONFIG_FILE` | AWS config file for the TUI and `delete-profile` when `aws_config_path` is unset. |

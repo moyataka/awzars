@@ -59,8 +59,12 @@ chromium --remote-debugging-port=9222 --user-data-dir="$HOME/.chrome-awzars"
 ```
 
 This opens a visible window, which you need for the first interactive sign-in.
-awzars's `--headless` only affects a Chrome it starts itself; the remote
-Chrome's own launch command decides whether it has a window. Keep the profile
+The remote Chrome's own launch command decides whether it has a window, but
+awzars's headless setting still changes how it waits: 5 minutes for you to
+sign in when headless is off, 30 seconds when it is on, and with headless on
+and no saved session (`remember_me` off and no `cookies.enc`) it fails before
+signing in. `credential-process` runs headless by default, so a refresh through
+remote Chrome gets 30 seconds unless the profile sets `headless = false`. Keep the profile
 directory if you want the remote browser to stay signed in; a directory under
 `/tmp` may be cleaned up.
 
@@ -88,6 +92,11 @@ The browser id in the URL changes every time Chrome restarts. Fetch
 
 Do not start Chrome with `--remote-debugging-address=0.0.0.0` on a shared
 network. Anyone who can reach the port can drive the browser.
+
+A forwarded port on `localhost` is no private channel either: every local user
+on that host can connect to it, and `/json/version` hands out the browser id.
+Use the tunnel only on a machine where you are the only user, or restrict who
+can reach the port.
 
 ## Use the session locally afterwards
 

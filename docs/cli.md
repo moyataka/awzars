@@ -57,7 +57,7 @@ options (not profile names) for `bash`, `zsh`, `fish`, `powershell` or
 | `7` | Profile is password-locked and not unlocked in this session |
 | `8` | AI agent detected without consent |
 | `9` | Wrong password |
-| `10` | A lock command needed a terminal on stdin |
+| `10` | A terminal was needed: `set-password`, `unlock` on a password-locked profile, or `set-mcp-access`, `enroll-mcp` and `revoke-mcp`, run without one |
 | `11` | Session unlock unavailable: the current boot cannot be identified |
 | `12` | MCP client authentication or authorization failed |
 | `128 + N` | Stopped by signal N (for example `130` for Ctrl-C) |

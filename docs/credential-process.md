@@ -153,22 +153,52 @@ those cookies.
 The [profile lock](../README.md#profile-lock-and-ai-consent-gate) applies to
 `credential-process` like it does to `login`.
 
-- **Password-locked profile, normal shell.** The AWS CLI passes its terminal
-  through to awzars. When stdin is a terminal, awzars asks for the password on
-  `/dev/tty`, then writes a session unlock token, so later AWS commands in the
-  same terminal session do not ask again until the token expires (8 hours by
-  default). Without a terminal (CI, cron, scripts) it refuses with exit code 7.
-  Run `awzars --profile work unlock` in the same session first.
-- **AI agent in the environment.** awzars never asks for a password or for
-  consent while an AI-agent marker is present, and the consent prompt needs a
-  terminal on stderr, which the AWS CLI does not provide. Grant consent from
-  your own terminal before starting the agent: `awzars --profile work unlock
-  --allow-ai`, or set `allow_ai = true` for an unlocked profile (TUI). Without
-  consent the call fails with exit code 8:
+- **Password-locked profile, normal shell.** awzars asks for the password on
+  the controlling terminal (`/dev/tty`). The AWS CLI pipes awzars's stdout and
+  stderr, but a process started from a terminal still has it, so the prompt
+  appears there. On success awzars writes a session unlock token, and later
+  AWS commands in the same terminal session do not ask again until it expires
+  (8 hours by default). Without a controlling terminal (CI, cron, services) it
+  refuses with exit code 7; run `awzars --profile work unlock` in that session
+  first.
+- **AI agent in the environment.** While an AI-agent marker is present, awzars
+  never asks for a password. On a profile without a password it asks y/N
+  consent, but only when stdin and stderr are both terminals, which is not the
+  case under the AWS CLI. If the agent drives that terminal itself, it can
+  answer the prompt, so do not rely on it as a human checkpoint. Without
+  consent the call fails with exit code 8.
+
+The consent or unlock has to be made in the same scope the agent's commands
+run in (see [Profile lock](../README.md#profile-lock-and-ai-consent-gate)):
+
+- **Terminal session.** From the terminal the agent will run in, before
+  starting it: `awzars --profile work unlock --allow-ai`, or set
+  `allow_ai = true` for a profile without a password (TUI). The error reads:
 
   ```text
-  Error: AI context detected (CLAUDECODE) for profile 'work'. Run `awzars --profile work unlock --allow-ai` to grant AI access for this terminal session.
+  Error: AI context detected (AI_AGENT) for profile 'work'. Run `awzars --profile work unlock --allow-ai` to grant AI access for this terminal session.
   ```
+
+- **Claude Code.** Commands carry `CLAUDE_CODE_SESSION_ID`, so the scope is
+  that conversation, and an unlock from another terminal does not apply. For a
+  profile without a password, run the unlock inside the conversation with the
+  `!` prefix:
+
+  ```text
+  Error: AI context detected (CLAUDECODE) for profile 'work'. Run `awzars --profile work unlock --allow-ai` inside this Claude Code session (for example with the `!` prefix) to grant AI access for this conversation. An unlock run in another terminal does not apply here.
+  ```
+
+  For a password-locked profile, get the conversation's id with
+  `! echo $CLAUDE_CODE_SESSION_ID`, then in your own terminal run
+  `CLAUDE_CODE_SESSION_ID=<id> awzars --profile work unlock --allow-ai`:
+
+  ```text
+  Error: AI context detected (CLAUDECODE) for profile 'work'. The profile is password-locked. A command run from Claude Code cannot prompt for the password. Run `! echo $CLAUDE_CODE_SESSION_ID` in this Claude Code session to get its id, then in a terminal run `CLAUDE_CODE_SESSION_ID=<id> awzars --profile work unlock --allow-ai`.
+  ```
+
+- **`AWZARS_SESSION_ID`.** If the agent and your terminal both export the same
+  value (letters, digits and `_`, up to 64), they share one scope. Run the
+  unlock in your terminal with it set.
 
 ## OS keyring locked (SSH sessions, after a reboot)
 
@@ -189,9 +219,10 @@ Unlock the OS keyring in this login session, then retry your original AWS CLI co
   security unlock-keychain ~/Library/Keychains/login.keychain-db
   ```
 
-If signing in succeeds but saving to the keyring fails, awzars still prints
-the credentials for that call and logs a warning. The next call cannot find
-them and signs in again.
+If signing in succeeds but saving to the keyring fails, awzars still returns
+the credentials for that call and logs a warning. The next call reads the
+keyring; while it is still locked, that read fails with the error above (exit
+code 5) instead of signing in again.
 
 ## Exit codes
 
