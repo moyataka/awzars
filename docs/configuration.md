@@ -1,0 +1,231 @@
+# Configuration reference
+
+awzars keeps its settings in one TOML file, `config.toml`, inside the awzars
+configuration directory. This page lists every setting the current code reads
+or writes. Most users only need `awzars configure` and never edit the file by
+hand.
+
+## Configuration directory
+
+`<config-dir>` in these docs means the directory awzars resolved at startup:
+
+1. `--config-dir <path>`, if given.
+2. Otherwise `AWZARS_CONFIG_DIR`, if set.
+3. Otherwise the platform default:
+
+| Platform | Default configuration directory |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/awzars` when that variable is an absolute path, otherwise `~/.config/awzars` |
+| macOS | `~/Library/Application Support/com.awzars.awzars` |
+
+The override must be a non-empty absolute path. A relative path fails with exit
+code 2:
+
+```console
+$ awzars --config-dir rel/x lock
+Error: Configuration error: --config-dir must be an absolute path (got rel/x)
+```
+
+`~/.awzars` is not used unless you select it with an override.
+
+Every command that touches the profile must see the same directory. If you use
+an override, put it in the `credential_process` command in `~/.aws/config` too:
+
+```ini
+[profile work]
+credential_process = /usr/local/bin/awzars --config-dir /home/me/awzars-config credential-process --profile work
+```
+
+## Files in the directory
+
+```text
+<config-dir>/                    mode 0700
+|-- config.toml                  settings, mode 0600
+|-- refresh-<profile>.lock       serializes credential refreshes per profile
+|-- mcp-management.lock          serializes config updates (configure, TUI saves, MCP commands)
+`-- chromium/<profile>/          remembered browser data, mode 0700
+    `-- cookies.enc              encrypted session cookies, mode 0600
+```
+
+- awzars sets the directory to `0700` when it creates it and tightens it again
+  before reading `config.toml`. If `config.toml` is readable by group or
+  others, awzars logs a warning and sets it to `0600`.
+- Writes go to a new temporary file in the same directory, which is synced and
+  then renamed over `config.toml`. A crash during a save leaves the previous
+  file in place.
+- `config.toml` larger than 1 MiB is rejected as a configuration error.
+- A file that does not parse makes every command that loads it exit with code 2.
+- AWS credentials, the cookie encryption key and the MCP enrollment key are
+  not in this directory. They are in the OS keyring (macOS Keychain or the
+  Linux Secret Service).
+- Session unlock tokens are not in this directory either; see
+  [Profile lock](../README.md#profile-lock-and-ai-consent-gate).
+
+## Unknown settings
+
+Keys awzars does not know are kept when it saves the file: at the top level,
+inside a `[profiles.<name>]` table and inside its `azure` table. `configure` and
+the TUI keep them too.
+
+The `read_only` tables are the exception. They reject unknown keys, so a typo
+there stops `config.toml` from loading (exit code 2) instead of being ignored.
+
+## Example
+
+```toml
+aws_config_path = "~/.aws/config"
+
+[profiles.work]
+role_arn = "arn:aws:iam::123456789012:role/Developer"
+region = "eu-west-1"
+remember_me = true
+allow_ai = false
+
+[profiles.work.azure]
+tenant_id = "00000000-0000-0000-0000-000000000000"
+app_id_uri = "https://signin.aws.amazon.com/saml"
+default_role_arn = "arn:aws:iam::123456789012:role/Developer"
+session_duration = 3600
+```
+
+This is close to what `awzars configure` writes. A new profile created with
+`configure --non-interactive` has no `remember_me` and no `region` line.
+
+## Top-level settings
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `aws_config_path` | string | unset | AWS config file that the TUI edits and that `delete-profile` scans for AWS profiles still pointing at the deleted awzars profile. |
+| `profiles` | table of profiles | empty | One `[profiles.<name>]` table per awzars profile. |
+
+`aws_config_path` resolution: `aws_config_path`, then `AWS_CONFIG_FILE` (when
+set and non-empty), then `~/.aws/config`. A leading `~` or `~/` is expanded to
+the home directory; `~user` is not. Other paths, including relative ones, are
+used as given, so a relative path depends on the current directory. This
+setting does not change which file the AWS CLI reads. An AWS config file
+larger than 1 MiB is not loaded, and the TUI refuses to save over it.
+
+## Profile settings
+
+A profile name may contain only letters, digits, `_` and `-`. Unset optional
+keys are left out of the file; `allow_ai` is always written.
+
+| Key | Type | Default | Set by | Purpose |
+|---|---|---|---|---|
+| `azure` | table | required | `configure`, TUI | Azure sign-in settings; see [below](#azure-table). |
+| `role_arn` | string | unset | `configure`, TUI, `login` | The role to request. `login` uses it unless `--role-arn` is given. `credential-process` requires it. |
+| `region` | string | unset | TUI | Region for the STS call. If unset, the AWS SDK's own region sources are tried, then `us-east-1`. |
+| `remember_me` | bool | unset | `configure`, `login`, TUI | Keep the browser session between sign-ins. See [remember_me](#remember_me). |
+| `headless` | bool | unset (`true` for `credential-process`) | TUI | Used by `credential-process` only. `false` makes refreshes open a visible browser. |
+| `no_sandbox` | bool | unset (`false`) | TUI | Start Chrome with its sandbox disabled. Needed when running as root. `login --no-sandbox` and `credential-process --no-sandbox` also turn it on. |
+| `allow_insecure_remote_chrome` | bool | unset (`false`) | TUI | Used by `credential-process` only: accept a `ws://` `CHROME_REMOTE_URL` to a loopback host. See [Remote Chrome](remote-chrome.md). |
+| `allow_ai` | bool | `false` | TUI | Persistent AI-agent consent for a profile without a password lock. See [allow_ai](#allow_ai). |
+| `lock_verifier` | string | unset | `set-password` | Argon2id hash of the profile password. Present means the profile is password-locked. Do not edit by hand. |
+| `lock_ttl_hours` | integer | unset (8) | hand edit | Default lifetime of an unlock token for this profile. Values above 720 are clamped to 720. `unlock --ttl-hours` overrides it. |
+| `lock_ai_markers` | list of strings | unset | hand edit | Environment variable names that mark an AI agent. Replaces the built-in detection. `[]` turns AI detection off for this profile. |
+| `mcp_readonly_accessible` | bool | `false` | `set-mcp-access` | Allows MCP client enrollment and restricted issuance for this profile. Left out of the file while `false`. |
+| `read_only` | table | unset | hand edit, `enroll-mcp` | Targets and MCP client grants for restricted sessions. See [read_only](#read_only). |
+| `principal_arn` | string | unset | none | Not read by this version. The SAML provider ARN is taken from the assertion. |
+
+### `azure` table
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `tenant_id` | string | required | Entra ID tenant ID. Must be a UUID. |
+| `app_id_uri` | string | required | The Enterprise Application's identifier (SAML audience), for example `https://signin.aws.amazon.com/saml` or `urn:amazon:webservices`. |
+| `session_duration` | integer | `3600` | Requested STS session length in seconds. `configure`, the TUI and `--session-duration` accept 900 to 43200. The role's maximum session duration in IAM still applies. |
+| `default_role_arn` | string | unset | Written by `configure` and the TUI as a copy of the profile's `role_arn`. Sign-in reads `role_arn`, not this key. |
+
+`app_id_uri` must be either an `https://` URI with a host name (not
+`localhost`, not an IP address) or a URN of the form `urn:<namespace>:<name>`.
+Whitespace, control characters, `<`, `>` and `"` are rejected. A stored value
+that breaks these rules is reported before any browser starts:
+
+```text
+profile 'work': app_id_uri in config.toml is not valid: ... Fix it with `awzars configure --profile work`.
+```
+
+`role_arn` must be an IAM role ARN in the `aws` partition. ARNs in `aws-cn` or
+`aws-us-gov` are rejected by `configure`, `--role-arn`, the TUI, and by `login`
+and `credential-process` when they read one from the file.
+
+`AWZARS_AZURE_TENANT_ID` and `AWZARS_AZURE_APP_ID_URI` supply defaults for
+`--azure-tenant` and `--azure-app` in `login` and `configure`. The Azure SDK
+variables `AZURE_TENANT_ID` and `AZURE_APP_ID_URI` are ignored.
+
+### `remember_me`
+
+| Command | How the value is chosen |
+|---|---|
+| `login` | `--remember-me`, then the stored value, then a "Stay logged in?" prompt (default No) when stdin and stderr are terminals. The prompt's answer is saved. With no terminal and no stored value, the session is not remembered. `--remember-me` itself is not saved. |
+| `credential-process` | The stored value, or `true` when unset. |
+| `configure` (interactive) | Asks "Stay logged in?" and saves the answer. The default is the stored value, or No. |
+
+With `remember_me = true`, local Chrome keeps its profile in
+`<config-dir>/chromium/<profile>/` and a successful sign-in saves the session
+cookies to `cookies.enc`. If you plan to use `credential-process`, answer Yes,
+or leave the key unset. An explicit `remember_me = false` with no saved
+`cookies.enc` makes headless refreshes fail before Chrome starts; see
+[credential-process](credential-process.md#headless-refresh).
+
+### `allow_ai`
+
+`allow_ai = true` lets AI agents use an unlocked profile in any session without
+`awzars unlock --allow-ai`. It is ignored while the profile has a password lock;
+a locked profile always needs `unlock --allow-ai` in the session. awzars sets
+it back to `false` when a password lock is set or removed, when the TUI clones
+the profile, and when `configure` or the TUI changes its tenant, app or role.
+`login --azure-tenant`, `--azure-app` or `--role-arn` asks for consent again
+instead of using it. The TUI will not turn it on while running under an AI
+agent.
+
+## `read_only`
+
+These tables configure [restricted read-only sessions](restricted-sessions.md).
+Both reject unknown keys.
+
+```toml
+[profiles.work.read_only.targets.workload]
+role_arn = "arn:aws:iam::123456789012:role/ExistingWorkloadRole"
+region = "ap-southeast-1"
+capabilities = ["s3-list-buckets", "eks-describe-cluster", "aws-read"]
+aws_read_operations = ["dynamodb/Query"]
+aws_read_resources = ["arn:aws:dynamodb:ap-southeast-1:123456789012:table/Orders"]
+```
+
+### `read_only.targets.<name>`
+
+The target name may contain letters, digits, `_` and `-`, up to 64 characters.
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `role_arn` | string | required | Existing role that the source profile's role can already assume. No wildcards. |
+| `region` | string | required | A concrete region in the `aws` partition. `*` is rejected. |
+| `capabilities` | list | required | Any of `s3-list-buckets`, `ec2-describe-instances`, `eks-describe-cluster`, `aws-read`. Unknown names fail to load. |
+| `aws_read_operations` | list of `service/ApiOperation` | empty | Catalog operations `aws-read` may use on this target. Empty allows none. No wildcards. |
+| `aws_read_resources` | list of ARNs | empty | Limits `aws-read` sessions to these resources. Empty means every resource in the target role's account. ARNs must be in that account. IAM wildcards inside the resource part are allowed; a bare `*` is not. |
+
+### `read_only.clients.<name>`
+
+Written by `awzars enroll-mcp` and removed by `awzars revoke-mcp`. Each grant
+holds `target`, `capabilities`, `secret_verifier` and `binding`. The binding is
+an HMAC over the grant and the profile's source, lock and target settings,
+keyed by a per-profile item in the OS keyring. Do not edit or copy these
+entries by hand: a changed or copied grant fails authentication (exit code 12).
+Changing a bound setting, such as the target's role or the profile's password,
+also invalidates the grant; enroll the client again.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `AWZARS_CONFIG_DIR` | Configuration directory, unless `--config-dir` is given. |
+| `AWZARS_AZURE_TENANT_ID`, `AWZARS_AZURE_APP_ID_URI` | Defaults for `--azure-tenant` and `--azure-app` (`login`, `configure`). |
+| `AWZARS_REFRESH_LOCK_TIMEOUT_SECS` | Seconds to wait for another process's refresh of the same profile. Default 60. |
+| `AWZARS_SESSION_ID` | Explicit scope for session unlock tokens, instead of the terminal session. |
+| `CHROME` | Path to the Chrome, Chromium or Edge binary. On macOS, a path to a `.app` bundle is resolved to the binary inside it. |
+| `CHROME_REMOTE_URL` | DevTools WebSocket URL of a remote Chrome. See [Remote Chrome](remote-chrome.md). |
+| `AWS_CONFIG_FILE` | AWS config file for the TUI and `delete-profile` when `aws_config_path` is unset. |
+| `RUST_LOG` | Log filter. Ignored with `--quiet`. |
+| `XDG_CONFIG_HOME` | Base of the default configuration directory on Linux. |
+| `XDG_RUNTIME_DIR` | Base of the unlock token directory, when set. |
