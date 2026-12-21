@@ -1420,3 +1420,47 @@ fn cursor_is_drawn_at_the_insertion_point() {
     press(&mut manager, KeyCode::Right).unwrap();
     assert!(draw(&mut manager).contains("d│ev"));
 }
+
+#[test]
+fn failed_save_from_the_unsaved_prompt_returns_to_the_form() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+
+    // A new awzars profile with only a name fails validation.
+    press(&mut manager, KeyCode::Char('a')).unwrap();
+    manager.form.as_mut().unwrap().fields[0].value = "new-profile".into();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::UnsavedConfirm { is_awzars: true });
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(manager.mode, Mode::AddAwzars);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Error);
+    assert_eq!(
+        manager.form.as_ref().unwrap().fields[0].value,
+        "new-profile"
+    );
+    assert!(draw(&mut manager).contains(" Add awzars Profile "));
+
+    // An AWS edit with an empty name fails validation; once corrected,
+    // the save goes through.
+    // Asked again, it can still be saved, discarded or cancelled.
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::UnsavedConfirm { is_awzars: true });
+    press(&mut manager, KeyCode::Char('n')).unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert!(manager.form.is_none());
+    edit_aws_field(&mut manager, "dev", 0);
+    manager.aws_form.as_mut().unwrap().fields[0].value.clear();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    assert_eq!(manager.mode, Mode::UnsavedConfirm { is_awzars: false });
+    press(&mut manager, KeyCode::Char('y')).unwrap();
+    assert_eq!(manager.mode, Mode::EditAws);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Error);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SEARCH_AWS);
+    manager.aws_form.as_mut().unwrap().fields[0].value = "dev".into();
+    manager.aws_form.as_mut().unwrap().fields[1].value = "eu-west-3".into();
+    ctrl(&mut manager, 's').unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        SEARCH_AWS.replacen("region = us-east-1", "region = eu-west-3", 1)
+    );
+}

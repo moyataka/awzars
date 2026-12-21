@@ -699,12 +699,10 @@ impl ConfigManager {
                 } else {
                     self.save_aws_form();
                 }
-                // If save failed, mode stays in the form; otherwise back to browse
-                if !matches!(
-                    self.mode,
-                    Mode::EditAwzars | Mode::AddAwzars | Mode::EditAws | Mode::AddAws
-                ) {
-                    // save succeeded, mode is already Browse
+                // A failed save keeps the form: go back to it, with the
+                // error in the status line, so it can be corrected.
+                if matches!(self.mode, Mode::UnsavedConfirm { .. }) {
+                    self.mode = self.form_mode(is_awzars);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -719,32 +717,35 @@ impl ConfigManager {
             }
             KeyCode::Esc => {
                 // Cancel — go back to editing
-                if is_awzars {
-                    self.mode = if self
-                        .form
-                        .as_ref()
-                        .is_some_and(|f| f.original_name.is_some())
-                    {
-                        Mode::EditAwzars
-                    } else {
-                        Mode::AddAwzars
-                    };
-                } else {
-                    self.mode = if self
-                        .aws_form
-                        .as_ref()
-                        .is_some_and(|f| f.original_name.is_some())
-                    {
-                        Mode::EditAws
-                    } else {
-                        Mode::AddAws
-                    };
-                }
+                self.mode = self.form_mode(is_awzars);
                 self.status = None;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The edit or add mode of the open awzars or AWS form.
+    fn form_mode(&self, is_awzars: bool) -> Mode {
+        if is_awzars {
+            if self
+                .form
+                .as_ref()
+                .is_some_and(|f| f.original_name.is_some())
+            {
+                Mode::EditAwzars
+            } else {
+                Mode::AddAwzars
+            }
+        } else if self
+            .aws_form
+            .as_ref()
+            .is_some_and(|f| f.original_name.is_some())
+        {
+            Mode::EditAws
+        } else {
+            Mode::AddAws
+        }
     }
 
     // ---- Awzars form handling ----
