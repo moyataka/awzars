@@ -267,7 +267,7 @@ impl ConfigManager {
                 Style::default().fg(Color::White)
             };
             let display_value = if field.editing {
-                format!("{}│", field.value)
+                with_cursor(field)
             } else {
                 field.value.clone()
             };
@@ -541,7 +541,7 @@ impl ConfigManager {
                 Style::default().fg(Color::White)
             };
             let display_value = if field.editing {
-                format!("{}│", field.value)
+                with_cursor(field)
             } else {
                 field.value.clone()
             };
@@ -893,6 +893,19 @@ impl ConfigManager {
 }
 
 // ---- Helpers ----
+
+/// A field being edited, with the cursor drawn at the insertion point.
+/// `cursor_pos` is a byte offset kept on a character boundary; anything
+/// else draws the cursor at the end rather than splitting a character.
+pub(super) fn with_cursor(field: &crate::tui::form::FormField) -> String {
+    let value = &field.value;
+    let at = if value.is_char_boundary(field.cursor_pos) {
+        field.cursor_pos
+    } else {
+        value.len()
+    };
+    format!("{}│{}", &value[..at], &value[at..])
+}
 
 /// List title: ` awzars Profiles (15) `, or while a search is typed or a
 /// filter is on, the short ` awzars (filter: prod) 3/15 `, so the query

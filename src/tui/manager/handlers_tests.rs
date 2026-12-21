@@ -1381,3 +1381,42 @@ fn opening_source_profile_keeps_its_value() {
     press(&mut manager, KeyCode::Tab).unwrap();
     assert_eq!(aws_field(&manager, SOURCE), "PROD-b");
 }
+
+#[test]
+fn cursor_is_drawn_at_the_insertion_point() {
+    use super::super::render::with_cursor;
+    use crate::tui::form::FormField;
+    use crate::tui::form_ops::FieldOp;
+    let mut field = FormField::new("test", String::new(), true);
+    field.start_edit();
+    for character in "aé🙂z".chars() {
+        field.apply(FieldOp::InsertChar(character));
+    }
+    assert_eq!(with_cursor(&field), "aé🙂z│");
+    field.apply(FieldOp::MoveLeft);
+    field.apply(FieldOp::MoveLeft);
+    assert_eq!(with_cursor(&field), "aé│🙂z");
+    field.apply(FieldOp::MoveHome);
+    assert_eq!(with_cursor(&field), "│aé🙂z");
+    // An offset inside a character never splits it.
+    field.cursor_pos = 2;
+    assert_eq!(with_cursor(&field), "aé🙂z│");
+    field.cursor_pos = 99;
+    assert_eq!(with_cursor(&field), "aé🙂z│");
+
+    // Both forms draw it there.
+    let (_directory, _path, mut manager) = search_manager(SEARCH_AWS);
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    manager.form.as_mut().unwrap().focused = 5; // Region
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "xyz");
+    press(&mut manager, KeyCode::Left).unwrap();
+    assert!(draw(&mut manager).contains("xy│z"));
+    press(&mut manager, KeyCode::Esc).unwrap();
+    press(&mut manager, KeyCode::Esc).unwrap();
+    edit_aws_field(&mut manager, "dev", 0);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    press(&mut manager, KeyCode::Home).unwrap();
+    press(&mut manager, KeyCode::Right).unwrap();
+    assert!(draw(&mut manager).contains("d│ev"));
+}
