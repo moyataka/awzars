@@ -440,6 +440,92 @@ fn an_unusable_grant_verifier_blocks_only_that_client_not_the_config() {
 }
 
 #[test]
+fn a_malformed_grant_binding_blocks_only_that_client_not_the_config() {
+    crate::storage::keyring::test_keychain::install();
+    let mut profile = profile();
+    let target: TargetName = "workload".parse().unwrap();
+    let mut enrolled = Vec::new();
+    for name in ["edited-agent", "intact-agent"] {
+        let client: McpClientName = name.parse().unwrap();
+        let (grant, secret) = McpClientGrant::enroll(
+            "work",
+            &profile,
+            &client,
+            target.clone(),
+            [ReadOnlyCapability::S3ListBuckets].into(),
+        )
+        .unwrap();
+        let binding = String::from(grant.binding.clone());
+        profile
+            .read_only
+            .as_mut()
+            .unwrap()
+            .insert_client(client.clone(), grant)
+            .unwrap();
+        enrolled.push((client, secret, binding));
+    }
+    let [(edited, edited_secret, binding), (intact, intact_secret, _)] = &enrolled[..] else {
+        unreachable!()
+    };
+    let mut config = crate::config::Config::default();
+    config.set_profile("work", profile);
+    let original = toml::to_string(&config).unwrap();
+    assert_eq!(original.matches(binding.as_str()).count(), 1);
+
+    for malformed in [
+        String::new(),
+        "not a binding".into(),
+        binding[..62].to_string(),
+        format!("{binding}00"),
+        format!("{}zz", &binding[..62]),
+        "\u{e9}".repeat(32),
+    ] {
+        let document = original.replace(binding.as_str(), &malformed);
+        let config: crate::config::Config = toml::from_str(&document)
+            .unwrap_or_else(|error| panic!("{malformed:?}: config did not load: {error}"));
+        let profile = config.get_profile("work").unwrap();
+        let error = profile
+            .authenticate_mcp(
+                "work",
+                edited,
+                &target,
+                ReadOnlyCapability::S3ListBuckets,
+                edited_secret,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{malformed:?}: the edited grant authenticated"));
+        assert!(
+            matches!(error, AwzarsError::McpAuthentication),
+            "{malformed:?}: {error:?}"
+        );
+        // The other client's binding still verifies (the full check, with
+        // its Argon2 secret verification, runs once below).
+        let intact_grant = &profile.read_only.as_ref().unwrap().clients[intact];
+        assert!(
+            intact_grant
+                .matches_profile("work", intact, profile)
+                .unwrap(),
+            "{malformed:?}"
+        );
+        // The malformed value is kept as it was on save.
+        assert_eq!(toml::to_string(&config).unwrap(), document);
+    }
+    let document = original.replace(binding.as_str(), "not a binding");
+    let config: crate::config::Config = toml::from_str(&document).unwrap();
+    config
+        .get_profile("work")
+        .unwrap()
+        .authenticate_mcp(
+            "work",
+            intact,
+            &target,
+            ReadOnlyCapability::S3ListBuckets,
+            intact_secret,
+        )
+        .unwrap();
+}
+
+#[test]
 fn a_binding_covers_the_client_name_capabilities_and_secret_verifier() {
     crate::storage::keyring::test_keychain::install();
     let mut profile = profile();

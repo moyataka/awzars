@@ -121,9 +121,31 @@ pub struct McpClientGrant {
     binding: EnrollmentBinding,
 }
 
+/// The HMAC tag that binds a grant to the profile state it was enrolled for.
+///
+/// A binding read from config.toml that fails [`EnrollmentBinding::try_from`]
+/// still loads, so one hand-edited grant cannot stop the whole config file
+/// from loading. It is kept unchanged on save and never verifies; the client
+/// must be revoked and enrolled again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-struct EnrollmentBinding(String);
+#[serde(from = "StoredEnrollmentBinding", into = "String")]
+struct EnrollmentBinding {
+    tag: String,
+    usable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct StoredEnrollmentBinding(String);
+
+impl From<StoredEnrollmentBinding> for EnrollmentBinding {
+    fn from(stored: StoredEnrollmentBinding) -> Self {
+        EnrollmentBinding::try_from(stored.0.clone()).unwrap_or(Self {
+            tag: stored.0,
+            usable: false,
+        })
+    }
+}
 
 impl TryFrom<String> for EnrollmentBinding {
     type Error = String;
@@ -131,13 +153,16 @@ impl TryFrom<String> for EnrollmentBinding {
         if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("Invalid MCP enrollment binding".into());
         }
-        Ok(Self(value))
+        Ok(Self {
+            tag: value,
+            usable: true,
+        })
     }
 }
 
 impl From<EnrollmentBinding> for String {
     fn from(value: EnrollmentBinding) -> Self {
-        value.0
+        value.tag
     }
 }
 
@@ -192,14 +217,15 @@ impl EnrollmentBinding {
             capabilities,
             verifier,
         )?;
-        Ok(Self(
-            binding_mac(&key, &document)?
+        Ok(Self {
+            tag: binding_mac(&key, &document)?
                 .finalize()
                 .into_bytes()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
-        ))
+            usable: true,
+        })
     }
 
     /// Constant-time check of the binding against the current profile state.
@@ -219,7 +245,10 @@ impl EnrollmentBinding {
             &grant.capabilities,
             &grant.secret_verifier,
         )?;
-        let Some(tag) = decode_hex(&self.0) else {
+        if !self.usable {
+            return Ok(false);
+        }
+        let Some(tag) = decode_hex(&self.tag) else {
             return Ok(false);
         };
         Ok(binding_mac(&key, &document)?.verify_slice(&tag).is_ok())
