@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Dates and times use `jiff` 1 instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543), so `deny.toml` no longer ignores that advisory. `credential-process` writes `Expiration` with a `Z` suffix instead of `+00:00`. Both are RFC 3339 UTC times, and expirations saved by earlier versions still load.
 
 ### Fixed
+- TUI forms no longer type a letter for Ctrl or Alt chords while a field is being edited. Ctrl+S now saves and Ctrl+D clears the field while editing, as the help says; before, they typed "s" and "d".
 - `enroll-mcp --secret-file` refuses a directory that is a symlink or writable by group or others. The config update lock refuses anything but a regular file, never follows a symlink and is tightened to 0600; the TUI profile save takes it too (#164).
 - `~/.aws/config` is read only up to 1 MiB, like `config.toml`. A larger file shows no AWS profiles and a save refuses instead of rewriting it.
 - A decrypt that misses the cookie keystore cache reads the keychain in turn with encrypt, and a cached keystore without the needed key is refreshed (#158).

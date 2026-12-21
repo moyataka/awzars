@@ -45,7 +45,9 @@ pub fn move_index(current: usize, delta: i32, len: usize) -> usize {
 /// `None` if the keystroke is not a text edit.
 ///
 /// Bindings:
-/// - char → InsertChar
+/// - char → InsertChar, plain or with Shift. A Ctrl or Alt chord is not
+///   text (Ctrl+S must save, not type "s"); Ctrl and Alt together still
+///   type, because AltGr arrives that way on some platforms.
 /// - Backspace → DeleteBack
 /// - Delete → DeleteForward
 /// - Left/Right/Home/End → cursor movement
@@ -59,9 +61,15 @@ pub fn key_to_field_op(mods: KeyModifiers, code: KeyCode) -> Option<FieldOp> {
         (_, KeyCode::Home) => Some(FieldOp::MoveHome),
         (_, KeyCode::End) => Some(FieldOp::MoveEnd),
         (KeyModifiers::CONTROL, KeyCode::Char('u')) => Some(FieldOp::Clear),
-        (_, KeyCode::Char(c)) => Some(FieldOp::InsertChar(c)),
+        (mods, KeyCode::Char(c)) if is_typing(mods) => Some(FieldOp::InsertChar(c)),
         _ => None,
     }
+}
+
+/// Whether a character key with `mods` types its character.
+fn is_typing(mods: KeyModifiers) -> bool {
+    let chord = mods & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+    chord.is_empty() || chord == KeyModifiers::CONTROL | KeyModifiers::ALT
 }
 
 impl FormField {
@@ -260,6 +268,31 @@ mod tests {
         assert_eq!(
             key_to_field_op(KeyModifiers::CONTROL, KeyCode::Char('u')),
             Some(FieldOp::Clear)
+        );
+    }
+
+    #[test]
+    fn ctrl_and_alt_chords_do_not_type() {
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ['s', 'd', 'x'] {
+                assert_eq!(
+                    key_to_field_op(mods, KeyCode::Char(c)),
+                    None,
+                    "{mods:?} {c}"
+                );
+            }
+        }
+        assert_eq!(
+            key_to_field_op(KeyModifiers::SHIFT, KeyCode::Char('S')),
+            Some(FieldOp::InsertChar('S'))
+        );
+        // AltGr is reported as Ctrl+Alt on some platforms.
+        assert_eq!(
+            key_to_field_op(
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                KeyCode::Char('@')
+            ),
+            Some(FieldOp::InsertChar('@'))
         );
     }
 

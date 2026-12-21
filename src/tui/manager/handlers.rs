@@ -759,6 +759,26 @@ impl ConfigManager {
         };
 
         if form.is_editing() {
+            // Ctrl+S and Ctrl+D work while a field is edited too: Ctrl+S
+            // keeps the text typed so far and saves, Ctrl+D clears the field.
+            match (mods, code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('s')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.finish_edit();
+                    }
+                    self.save_awzars_form();
+                    return Ok(());
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.apply(FieldOp::Clear);
+                    }
+                    form.update_region_suggestions();
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             // Check if we should intercept for region autocomplete
             if form.has_region_suggestions() {
                 match (mods, code) {
@@ -868,6 +888,28 @@ impl ConfigManager {
         };
 
         if form.is_editing() {
+            // Ctrl+S and Ctrl+D work while a field is edited too: Ctrl+S
+            // keeps the text typed so far and saves, Ctrl+D clears the field.
+            match (mods, code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('s')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.finish_edit();
+                    }
+                    self.save_aws_form();
+                    return Ok(());
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                    if let Some(field) = form.editing_field_mut() {
+                        field.apply(FieldOp::Clear);
+                    }
+                    form.update_suggestions();
+                    form.update_source_suggestions();
+                    form.update_region_suggestions();
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             // Check if we should intercept for credential_process autocomplete
             if form.has_suggestions() {
                 match (mods, code) {

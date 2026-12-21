@@ -1190,3 +1190,84 @@ fn awzars_delete_from_a_filtered_list_removes_the_visible_profile() {
     assert_eq!(selected_awzars(&manager), Some("beta-prod"));
     assert_eq!(visible_awzars(&manager), ["beta-prod", "gamma-PROD"]);
 }
+
+// ---- Form editing keys ----
+
+/// Opens the edit form of the AWS profile `name` and focuses `field`.
+fn edit_aws_field(manager: &mut ConfigManager, name: &str, field: usize) {
+    press(manager, KeyCode::Char('2')).unwrap();
+    let row = visible_aws(manager)
+        .iter()
+        .position(|n| *n == name)
+        .unwrap();
+    manager.select_visible_row(row);
+    press(manager, KeyCode::Char('e')).unwrap();
+    assert_eq!(manager.mode, Mode::EditAws);
+    let form = manager.aws_form.as_mut().unwrap();
+    form.focused = form
+        .visible_field_indices()
+        .iter()
+        .position(|&index| index == field)
+        .unwrap();
+}
+
+fn aws_field(manager: &ConfigManager, field: usize) -> &str {
+    &manager.aws_form.as_ref().unwrap().fields[field].value
+}
+
+fn ctrl(manager: &mut ConfigManager, c: char) -> Result<()> {
+    manager.handle_key(KeyModifiers::CONTROL, KeyCode::Char(c))
+}
+
+#[test]
+fn ctrl_s_and_ctrl_d_work_while_an_aws_field_is_edited() {
+    let (_directory, path, mut manager) = search_manager(SEARCH_AWS);
+    edit_aws_field(&mut manager, "dev", 1);
+    press(&mut manager, KeyCode::Enter).unwrap();
+    ctrl(&mut manager, 'd').unwrap();
+    assert_eq!(aws_field(&manager, 1), "");
+    assert!(manager.aws_form.as_ref().unwrap().is_editing());
+    type_text(&mut manager, "ap-south-1");
+    for mods in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        manager.handle_key(mods, KeyCode::Char('x')).unwrap();
+    }
+    assert_eq!(aws_field(&manager, 1), "ap-south-1");
+    ctrl(&mut manager, 's').unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        SEARCH_AWS.replacen("region = us-east-1", "region = ap-south-1", 1)
+    );
+}
+
+#[test]
+fn ctrl_s_while_an_awzars_field_is_edited_saves_the_form() {
+    const TEST_DIRECTORY: &str = "AWZARS_TUI_CTRL_S_EDITING_TEST";
+    let Ok(directory) = std::env::var(TEST_DIRECTORY) else {
+        return run_in_child(
+            "ctrl_s_while_an_awzars_field_is_edited_saves_the_form",
+            TEST_DIRECTORY,
+        );
+    };
+    crate::config::set_config_dir_override(&directory).unwrap();
+    let mut config = tui_config(&directory);
+    config.set_profile("dev", tui_profile());
+    config.save().unwrap();
+    let mut manager = ConfigManager::new(Config::load().unwrap()).unwrap();
+
+    press(&mut manager, KeyCode::Char('e')).unwrap();
+    manager.form.as_mut().unwrap().focused = 5; // Region
+    press(&mut manager, KeyCode::Enter).unwrap();
+    type_text(&mut manager, "eu-west-1");
+    ctrl(&mut manager, 'd').unwrap();
+    assert_eq!(manager.form.as_ref().unwrap().fields[5].value, "");
+    type_text(&mut manager, "eu-west-2");
+    ctrl(&mut manager, 's').unwrap();
+    assert_eq!(manager.mode, Mode::Browse);
+    assert_eq!(manager.status.as_ref().unwrap().0, StatusLevel::Success);
+    assert_eq!(
+        Config::load().unwrap().profiles["dev"].region.as_deref(),
+        Some("eu-west-2")
+    );
+}

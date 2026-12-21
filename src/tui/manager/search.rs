@@ -202,11 +202,6 @@ impl ConfigManager {
             (_, KeyCode::Down) => self.move_active_selection(1),
             _ => {
                 let op = match key_to_field_op(mods, code) {
-                    Some(FieldOp::InsertChar(_))
-                        if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        None
-                    }
                     // The cursor stays at the end of the query: no cursor
                     // movement, so no hidden insertion point.
                     Some(op @ (FieldOp::InsertChar(_) | FieldOp::DeleteBack | FieldOp::Clear)) => {
