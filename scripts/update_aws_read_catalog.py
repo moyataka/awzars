@@ -84,6 +84,7 @@ EXCLUDED_OPERATIONS = {
     "chime-sdk-meetings/GetAttendee": "chime:GetAttendee",
     "chime-sdk-meetings/ListAttendees": "chime:ListAttendees",
     "cloudformation/GetTemplate": "cloudformation:GetTemplate",  # Template bodies can hold secrets.
+    "codebuild/BatchGetBuildBatches": "codebuild:BatchGetBuildBatches",  # Build environment variables.
     "codebuild/BatchGetBuilds": "codebuild:BatchGetBuilds",  # Build environment variables.
     "codebuild/BatchGetProjects": "codebuild:BatchGetProjects",
     "codepipeline/GetJobDetails": "codepipeline:GetJobDetails",
@@ -94,6 +95,8 @@ EXCLUDED_OPERATIONS = {
     "ebs/GetSnapshotBlock": "ebs:GetSnapshotBlock",
     "ec2/DescribeInstanceAttribute": "ec2:DescribeInstanceAttribute",
     "ec2/DescribeLaunchTemplateVersions": "ec2:DescribeLaunchTemplateVersions",  # EC2 user data.
+    "ec2/DescribeSpotFleetRequests": "ec2:DescribeSpotFleetRequests",  # EC2 user data.
+    "ec2/DescribeSpotInstanceRequests": "ec2:DescribeSpotInstanceRequests",  # EC2 user data.
     "ec2/GetConsoleOutput": "ec2:GetConsoleOutput",
     "ec2/GetLaunchTemplateData": "ec2:GetLaunchTemplateData",  # EC2 user data.
     "ec2/GetVpnConnectionDeviceSampleConfiguration": "ec2:GetVpnConnectionDeviceSampleConfiguration",
@@ -101,6 +104,7 @@ EXCLUDED_OPERATIONS = {
     "ecs/DescribeTasks": "ecs:DescribeTasks",  # Container override environment variables.
     "elasticbeanstalk/DescribeConfigurationSettings": "elasticbeanstalk:DescribeConfigurationSettings",
     "emr-serverless/GetDashboardForJobRun": "emr-serverless:GetDashboardForJobRun",
+    "emr/ListBootstrapActions": "elasticmapreduce:ListBootstrapActions",  # Bootstrap script arguments.
     "gamelift/GetComputeAccess": "gamelift:GetComputeAccess",
     "gamelift/GetInstanceAccess": "gamelift:GetInstanceAccess",
     "kinesis-video-signaling/GetIceServerConfig": "kinesisvideo:GetIceServerConfig",
@@ -116,6 +120,10 @@ EXCLUDED_OPERATIONS = {
     "mediapackage/ListChannels": "mediapackage:ListChannels",
     "payment-cryptography/GetParametersForExport": "payment-cryptography:GetParametersForExport",
     "payment-cryptography/GetParametersForImport": "payment-cryptography:GetParametersForImport",
+    # SageMaker job descriptions return the container environment variables.
+    "sagemaker/DescribeProcessingJob": "sagemaker:DescribeProcessingJob",
+    "sagemaker/DescribeTrainingJob": "sagemaker:DescribeTrainingJob",
+    "sagemaker/DescribeTransformJob": "sagemaker:DescribeTransformJob",
     "snowball/GetJobManifest": "snowball:GetJobManifest",
     "snowball/GetJobUnlockCode": "snowball:GetJobUnlockCode",
     "ssm/GetCommandInvocation": "ssm:GetCommandInvocation",

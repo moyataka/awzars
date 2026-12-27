@@ -26,7 +26,7 @@ pub struct OperationDescription {
 /// exclusion list (`catalog-excluded.json`) is not compiled in; `--check`
 /// covers it.
 #[cfg(test)]
-const CATALOG_SHA256: &str = "8322923fea8ec4e2a9f1fc88e36ca20d4901542996851f9477c5b455eb718726";
+const CATALOG_SHA256: &str = "500c619e52f63e3e01b90bf1674e21feb168563e9b8c9fec7fe7597d8aa0f8dc";
 
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     serde_json::from_str(include_str!("catalog.json")).expect("validated built-in AWS read catalog")
@@ -294,6 +294,7 @@ mod tests {
         "chime:GetAttendee",
         "chime:ListAttendees",
         "cloudformation:GetTemplate",
+        "codebuild:BatchGetBuildBatches",
         "codebuild:BatchGetBuilds",
         "codebuild:BatchGetProjects",
         "codepipeline:GetJobDetails",
@@ -304,12 +305,15 @@ mod tests {
         "ebs:GetSnapshotBlock",
         "ec2:DescribeInstanceAttribute",
         "ec2:DescribeLaunchTemplateVersions",
+        "ec2:DescribeSpotFleetRequests",
+        "ec2:DescribeSpotInstanceRequests",
         "ec2:GetConsoleOutput",
         "ec2:GetLaunchTemplateData",
         "ec2:GetVpnConnectionDeviceSampleConfiguration",
         "ecs:DescribeTaskDefinition",
         "ecs:DescribeTasks",
         "elasticbeanstalk:DescribeConfigurationSettings",
+        "elasticmapreduce:ListBootstrapActions",
         "emr-serverless:GetDashboardForJobRun",
         "gamelift:GetComputeAccess",
         "gamelift:GetInstanceAccess",
@@ -325,6 +329,9 @@ mod tests {
         "mediapackage:ListChannels",
         "payment-cryptography:GetParametersForExport",
         "payment-cryptography:GetParametersForImport",
+        "sagemaker:DescribeProcessingJob",
+        "sagemaker:DescribeTrainingJob",
+        "sagemaker:DescribeTransformJob",
         "snowball:GetJobManifest",
         "snowball:GetJobUnlockCode",
         "ssm:GetCommandInvocation",
