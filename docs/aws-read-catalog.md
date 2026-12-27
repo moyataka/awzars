@@ -95,8 +95,11 @@ AWS IAM actions can cover several API operations (for example API Gateway's
 `apigateway:GET`). The session is bounded by IAM action granularity, while MCP
 must still execute only the exact approved API. Sessions that use
 `apigateway:GET` are explicitly denied the API key and usage-plan key paths.
-Without `aws_read_resources` the allow statement uses `Resource: "*"`, limited
-to the target account by the account condition below. It is not an API-level sandbox.
+The allow statement uses `Resource: "*"`, limited to the target account by the
+account condition below. With `aws_read_resources` set, the policy also
+explicitly denies the operation's actions on any resource outside that list,
+even when a resource-based policy grants the session directly. It is not an
+API-level sandbox.
 The existing role must already permit the action; session policies cannot add
 permissions. Every catalog policy is tested against the STS 2,048-character limit.
 
