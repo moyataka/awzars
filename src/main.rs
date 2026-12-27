@@ -5,6 +5,7 @@ use awzars::error::AwzarsError;
 use clap::Parser;
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -39,19 +40,14 @@ async fn main() -> ExitCode {
     }
 
     // Setup logging
-    let log_level = default_log_filter(args.verbose);
-
     let log_filter = if private_output {
         EnvFilter::new("off")
     } else if args.quiet {
         EnvFilter::new("error")
     } else {
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level))
+        user_log_filter(args.verbose, std::env::var("RUST_LOG").ok().as_deref())
     };
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(log_filter)
-        .init();
+    log_subscriber(log_filter).init();
 
     let operation = run(args);
     tokio::pin!(operation);
@@ -196,13 +192,43 @@ fn install_panic_hook(private_output: bool) {
 /// `WS Invalid message` warning for every CDP message it cannot parse, which is
 /// harmless during login (#48). Its only other event at warn or above is the
 /// connection error, which still shows. `-v` or `RUST_LOG` shows the warnings.
+///
+/// `-vv` and `-vvv` raise only awzars itself; dependencies stay at `info`,
+/// because several of them print request and message payloads at `debug` and
+/// `trace` (see [`DEPENDENCY_LOG_CAP`]).
 fn default_log_filter(verbose: u8) -> &'static str {
     match verbose {
         0 => "warn,chromiumoxide::handler=error",
         1 => "info",
-        2 => "debug",
-        _ => "trace",
+        2 => "awzars=debug,info",
+        _ => "awzars=trace,info",
     }
+}
+
+/// Upper bound applied on top of every log filter, including `RUST_LOG`.
+///
+/// These crates print payloads at `debug` or `trace`: chromiumoxide and
+/// tungstenite log every CDP frame (cookie values, the SAML response), and the
+/// AWS SDK runtime and SigV4 signer log whole HTTP requests and responses (the
+/// SAML assertion, STS credentials).
+const DEPENDENCY_LOG_CAP: &str =
+    "trace,chromiumoxide=info,tungstenite=info,aws_smithy_runtime=info,aws_sigv4=info";
+
+/// Log filter from `RUST_LOG` when it is set and valid, else from `-v`.
+fn user_log_filter(verbose: u8, rust_log: Option<&str>) -> EnvFilter {
+    rust_log
+        .and_then(|directives| EnvFilter::try_new(directives).ok())
+        .unwrap_or_else(|| EnvFilter::new(default_log_filter(verbose)))
+}
+
+/// Stderr subscriber that logs only what both `filter` and
+/// [`DEPENDENCY_LOG_CAP`] enable.
+fn log_subscriber(filter: EnvFilter) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .finish()
+        .with(EnvFilter::new(DEPENDENCY_LOG_CAP))
 }
 
 fn error_to_exit_code(e: &AwzarsError) -> u8 {
@@ -243,7 +269,6 @@ fn error_to_exit_code(e: &AwzarsError) -> u8 {
 mod tests {
     use super::*;
     use tracing::Level;
-    use tracing_subscriber::prelude::*;
 
     #[test]
     fn private_panic_diagnostics_never_echo_payload_or_write_terminal_controls() {
@@ -302,9 +327,78 @@ mod tests {
     fn default_filter_per_verbosity() {
         assert_eq!(default_log_filter(0), "warn,chromiumoxide::handler=error");
         assert_eq!(default_log_filter(1), "info");
-        assert_eq!(default_log_filter(2), "debug");
-        assert_eq!(default_log_filter(3), "trace");
-        assert_eq!(default_log_filter(u8::MAX), "trace");
+        assert_eq!(default_log_filter(2), "awzars=debug,info");
+        assert_eq!(default_log_filter(3), "awzars=trace,info");
+        assert_eq!(default_log_filter(u8::MAX), "awzars=trace,info");
+    }
+
+    /// Evaluates `check` under the subscriber `main` installs for `filter`.
+    fn enabled_in_subscriber(filter: EnvFilter, check: impl FnOnce() -> bool) -> bool {
+        tracing::subscriber::with_default(log_subscriber(filter), check)
+    }
+
+    /// #193: dependencies that log cookies, the SAML response or STS
+    /// credentials stay quiet at `-vv`/`-vvv` and under a verbose `RUST_LOG`.
+    #[test]
+    fn verbose_logging_never_enables_dependency_payload_logs() {
+        let payload_logs: [fn() -> bool; 5] = [
+            || tracing::enabled!(target: "chromiumoxide::conn", Level::TRACE),
+            || {
+                tracing::enabled!(
+                    target: "chromiumoxide::conn::raw_ws::parse_errors",
+                    Level::DEBUG
+                )
+            },
+            || tracing::enabled!(target: "tungstenite::protocol", Level::TRACE),
+            || tracing::enabled!(target: "aws_smithy_runtime::client::orchestrator", Level::TRACE),
+            || tracing::enabled!(target: "aws_sigv4::http_request::sign", Level::TRACE),
+        ];
+        let rust_logs = [
+            "trace",
+            "debug",
+            "chromiumoxide=trace,tungstenite=trace,aws_smithy_runtime=trace,aws_sigv4=trace",
+            "chromiumoxide::conn=trace,aws_smithy_runtime::client::orchestrator=trace",
+        ];
+        for (index, payload_log) in payload_logs.iter().enumerate() {
+            for verbose in 0..=3 {
+                assert!(
+                    !enabled_in_subscriber(user_log_filter(verbose, None), payload_log),
+                    "payload log {index} enabled at verbose={verbose}"
+                );
+            }
+            for rust_log in rust_logs {
+                assert!(
+                    !enabled_in_subscriber(user_log_filter(0, Some(rust_log)), payload_log),
+                    "payload log {index} enabled with RUST_LOG={rust_log}"
+                );
+            }
+        }
+        // awzars's own logs and the CDP warnings keep their verbosity.
+        assert!(enabled_in_subscriber(user_log_filter(3, None), || {
+            tracing::enabled!(target: "awzars::browser::chromium", Level::TRACE)
+        }));
+        assert!(enabled_in_subscriber(user_log_filter(2, None), || {
+            tracing::enabled!(target: "awzars", Level::DEBUG)
+        }));
+        assert!(!enabled_in_subscriber(user_log_filter(2, None), || {
+            tracing::enabled!(target: "awzars", Level::TRACE)
+        }));
+        assert!(enabled_in_subscriber(
+            user_log_filter(0, Some("trace")),
+            || tracing::enabled!(target: "awzars::auth::aws::sts", Level::TRACE)
+        ));
+        assert!(enabled_in_subscriber(user_log_filter(1, None), || {
+            tracing::enabled!(target: "chromiumoxide::handler", Level::WARN)
+        }));
+        // An off or invalid RUST_LOG behaves as before.
+        assert!(!enabled_in_subscriber(
+            user_log_filter(3, Some("off")),
+            || tracing::enabled!(target: "chromiumoxide::handler", Level::ERROR)
+        ));
+        assert!(enabled_in_subscriber(
+            user_log_filter(3, Some("awzars=notalevel")),
+            || tracing::enabled!(target: "awzars", Level::TRACE)
+        ));
     }
 
     #[test]

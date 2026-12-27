@@ -189,8 +189,9 @@ async fn launch_browser_for_login(params: &LoginParams) -> Result<AzureLoginBrow
     let remember_me_for_launch = use_persistent_profile(use_cookie_store, params.remember_me);
 
     // SECURITY: tenant IDs are PII-adjacent (aid targeted phishing). Only the
-    // first 8 chars appear in logs at any verbosity, so -vvv output is safe
-    // to paste into bug reports.
+    // first 8 chars appear in logs at any verbosity. `-vvv` output still names
+    // profiles and hosts, so redact it as the bug report form asks; payload
+    // logs from dependencies (cookies, SAML, STS) stay off (#193).
     tracing::info!(
         "Starting Azure AD login for tenant: {}…",
         params.tenant_id.get(..8).unwrap_or("????????")

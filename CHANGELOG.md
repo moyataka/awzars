@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- `-vv`, `-vvv` and `RUST_LOG` no longer print browser session cookies, the SAML response or STS credentials from dependency logs (#193).
+
 ## [1.1.0] - 2026-12-22
 
 Feature release. It adds restricted read-only sessions (`read-only`, `aws-read`, `read-catalog`) with local MCP client grants, session policies for `login`, persistent AI consent, wider AI-agent detection, TUI profile search and shell completions, replaces `chrono` with `jiff`, and includes the remaining bug fixes from the development branch. The README is rewritten and the reference material moved into guides under `docs/`.

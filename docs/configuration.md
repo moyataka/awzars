@@ -264,6 +264,6 @@ profile's password, also invalidates the grant.
 | `CHROME` | Path to the Chrome, Chromium or Edge binary. On macOS, a path to a `.app` bundle is resolved to the binary inside it. |
 | `CHROME_REMOTE_URL` | DevTools WebSocket URL of a remote Chrome. See [Remote Chrome](remote-chrome.md). |
 | `AWS_CONFIG_FILE` | AWS config file for the TUI and `delete-profile` when `aws_config_path` is unset. |
-| `RUST_LOG` | Log filter. Ignored with `--quiet`. |
+| `RUST_LOG` | Log filter, used instead of `-v`. Ignored with `--quiet`. chromiumoxide, tungstenite, `aws_smithy_runtime` and `aws_sigv4` never log below `info`, whatever it says, because they print cookies, the SAML response and credentials at `debug` and `trace`. |
 | `XDG_CONFIG_HOME` | Base of the default configuration directory on Linux. |
 | `XDG_RUNTIME_DIR` | Base of the unlock token directory, when set. |

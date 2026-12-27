@@ -25,7 +25,7 @@ Global options work on every command:
 | Option | Effect |
 |---|---|
 | `-p`, `--profile <name>` | awzars profile (default: `default`) |
-| `-v`, `-vv`, `-vvv` | Log level `info`, `debug`, `trace` (to stderr) |
+| `-v`, `-vv`, `-vvv` | Log level `info`, `debug`, `trace` for awzars (to stderr). Dependencies stay at `info`, so browser cookies, the SAML response and STS credentials are not logged. |
 | `-q`, `--quiet` | Hide status text, text/table results and logs below error; overrides `-v` and `RUST_LOG`. JSON output, required prompts and the TUI still work. |
 | `--config-dir <path>` | Absolute configuration directory; overrides `AWZARS_CONFIG_DIR` |
 
