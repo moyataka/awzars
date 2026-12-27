@@ -175,7 +175,7 @@ Environment variables:
 - `AWZARS_REFRESH_LOCK_TIMEOUT_SECS`: how long a `login` / `credential-process` waits for another refresh of the same profile (positive whole seconds; default 60; anything else falls back to 60). On timeout the call fails with exit code 5.
 - `AWZARS_SESSION_ID` (`[A-Za-z0-9_]{1,64}`): overrides the unlock token's session scope, for detached/headless/CI contexts where no controlling terminal sits in the process ancestry. `CLAUDE_CODE_SESSION_ID` is used as the scope when it is set and `AWZARS_SESSION_ID` is not (see Profile Locking).
 - `CHROME_REMOTE_URL`: use a remote Chrome (see Remote Chrome Setup). `CHROME`: path to the local Chrome binary (a macOS `.app` bundle is resolved to its binary).
-- `RUST_LOG`: log filter when `--quiet` is not set.
+- `RUST_LOG`: log filter when `--quiet` is not set. `-vv`/`-vvv` raise only awzars's own logs; `main.rs` caps chromiumoxide, tungstenite, `aws_smithy_runtime` and `aws_sigv4` at `info` on top of any filter, `RUST_LOG` included, because they log CDP frames and HTTP bodies (#193).
 
 Login options: `--role-arn`, `--azure-tenant`, `--azure-app`, `--session-duration`, `--session-policy FILE`, `--headless`, `--no-sandbox`, `--force-refresh`, `-o`/`--output` (text/json/table), `--credential-process`, `--show-secrets`, `--remember-me`, `--allow-insecure-remote-chrome`, `--session-remember` (persist AI consent for the session; default re-prompts every call)
 
