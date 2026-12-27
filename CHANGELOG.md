@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 - `-vv`, `-vvv` and `RUST_LOG` no longer print browser session cookies, the SAML response or STS credentials from dependency logs (#193).
+- The SAML sign-in no longer uses AWS endpoint overrides from the environment (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_STS`) or the shared config file (`endpoint_url`, `[services]`), so the SAML assertion is only sent to AWS STS (#192). Upgrade note: the exchange also ignores the FIPS (`AWS_USE_FIPS_ENDPOINT`, `use_fips_endpoint`), dual-stack (`AWS_USE_DUALSTACK_ENDPOINT`, `use_dualstack_endpoint`) and retry (`AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`, `max_attempts`, `retry_mode`) settings in the environment and the shared config file, and uses the SDK defaults instead.
 
 ## [1.1.0] - 2026-12-22
 
