@@ -162,10 +162,12 @@ consumer <-- 15-minute restricted session-+
 ```
 
 Each request issues a fresh final session. Source credentials may use the
-existing source cache and refresh flow; final credentials never enter that
-cache. A failure returns an error, never unrestricted credentials. The final
-STS client uses the explicit source credentials and the configured region,
-without loading AWS profile, credential or endpoint overrides.
+existing source cache and refresh flow, except with `--client`, which uses only
+the stored source credentials and never starts a sign-in. Final credentials
+never enter that cache. A failure returns an error, never unrestricted
+credentials. The final STS client uses the explicit source credentials and the
+configured region, without loading AWS profile, credential or endpoint
+overrides.
 
 | Capability | AWS permission and scope |
 |---|---|
@@ -294,7 +296,9 @@ For each read, the MCP server reads the secret, runs
 writes the secret to stdin followed by EOF, and captures the credential JSON. It
 keeps no secret or session cache between requests. The same registration works
 across MCP restarts and terminals, with no per-read password or approval
-prompt. awzars keeps its normal internal source-credential cache and refresh.
+prompt. awzars uses the profile's stored source credentials and never starts a
+sign-in for a client read. When they have expired, reads fail until you run
+`awzars --profile work login` in a terminal.
 
 awzars checks eligibility and scope before using source credentials, and checks
 the saved authorization again right before printing credentials. Failed

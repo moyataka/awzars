@@ -277,3 +277,99 @@ async fn authenticated_reads_do_not_open_the_normal_gate_or_return_source_creden
     );
     cache.clear().unwrap();
 }
+
+#[tokio::test]
+async fn client_reads_use_only_the_stored_source_session() {
+    crate::storage::keyring::test_keychain::install();
+    let name = format!("mcp_stored_{}", uuid::Uuid::new_v4().simple());
+    let mut profile = Profile::new(crate::config::AzureConfig::new(
+        "tenant",
+        "https://signin.aws.amazon.com/saml",
+    ));
+    profile.mcp_readonly_accessible = true;
+    profile.role_arn = Some("arn:aws:iam::111111111111:role/Source".into());
+    profile.read_only = Some(
+        toml::from_str(
+            r#"
+        [targets.workload]
+        role_arn = "arn:aws:iam::123456789012:role/Workload"
+        region = "ap-southeast-1"
+        capabilities = ["s3-list-buckets"]
+    "#,
+        )
+        .unwrap(),
+    );
+    let client: crate::auth::mcp::McpClientName = "incident-agent".parse().unwrap();
+    let target: TargetName = "workload".parse().unwrap();
+    let (grant, secret) = McpClientGrant::enroll(
+        &name,
+        &profile,
+        &client,
+        target.clone(),
+        [ReadOnlyCapability::S3ListBuckets].into(),
+    )
+    .unwrap();
+    profile
+        .read_only
+        .as_mut()
+        .unwrap()
+        .insert_client(client.clone(), grant)
+        .unwrap();
+    let identity = crate::auth::credentials::credential_identity(
+        &profile.azure.tenant_id,
+        &profile.azure.app_id_uri,
+        profile.role_arn.as_deref(),
+    );
+    let cache = crate::storage::cache::CacheHandle::new(&name).unwrap();
+    let keyring = crate::storage::keyring::KeyringStorage::new(&name).unwrap();
+    // Returns the source key the issuer received, if it was called.
+    let issue = || async {
+        let request = profile
+            .authenticate_mcp(
+                &name,
+                &client,
+                &target,
+                ReadOnlyCapability::S3ListBuckets,
+                &secret,
+            )
+            .unwrap();
+        let mut issued = None;
+        let result = issue_mcp_credentials_with(&request, |request, source| {
+            issued = Some(source.access_key_id.clone());
+            crate::auth::aws::read_only::issue_mock(request, source, || {})
+        })
+        .await;
+        (result.map(|_| ()), issued)
+    };
+
+    // No stored source session, then an expired one: no sign-in is started
+    // and nothing is issued.
+    let (result, issued) = issue().await;
+    assert!(
+        matches!(result, Err(AwzarsError::CredentialExpired)),
+        "{result:?}"
+    );
+    assert_eq!(issued, None);
+    let expired = CredentialProcessOutput::new("EXPIRED-SOURCE", "source-secret")
+        .with_session_token("source-token")
+        .with_expiration("2000-01-01T00:00:00Z");
+    keyring.store_credentials(&expired, &identity).unwrap();
+    cache.store(&expired, &identity).unwrap();
+    let (result, issued) = issue().await;
+    assert!(
+        matches!(result, Err(AwzarsError::CredentialExpired)),
+        "{result:?}"
+    );
+    assert_eq!(issued, None);
+
+    // A valid stored source session is used as is.
+    cache.clear().unwrap();
+    let valid = CredentialProcessOutput::new("STORED-SOURCE", "source-secret")
+        .with_session_token("source-token")
+        .with_expiration("2030-01-01T00:00:00Z");
+    keyring.store_credentials(&valid, &identity).unwrap();
+    let (result, issued) = issue().await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(issued.as_deref(), Some("STORED-SOURCE"));
+    cache.clear().unwrap();
+}
