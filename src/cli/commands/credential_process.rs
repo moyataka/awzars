@@ -96,21 +96,24 @@ async fn issue_mcp_credentials_with<'a, F>(
 where
     F: std::future::Future<Output = Result<crate::auth::aws::read_only::ReadOnlyCredentials>>,
 {
-    let (source, guard) = load_source_credentials(
+    // This path never starts a sign-in: it uses only the stored source
+    // session, which the user renews with `awzars login` in a terminal.
+    let profile = authenticated.profile();
+    let identity = crate::auth::credentials::credential_identity(
+        &profile.azure.tenant_id,
+        &profile.azure.app_id_uri,
+        profile.role_arn.as_deref(),
+    );
+    let source = crate::auth::credentials::try_load_credentials(
         authenticated.profile_name(),
-        authenticated.profile(),
-        RefreshOptions {
-            quiet: true,
-            headless: true,
-            ..Default::default()
-        },
-    )
-    .await?;
-    drop(guard);
+        &identity,
+        profile.azure.session_duration,
+        false,
+    )?
+    .ok_or(AwzarsError::CredentialExpired)?;
     issue(authenticated.request(), source).await
 }
 
-#[derive(Default)]
 struct RefreshOptions {
     refresh: bool,
     quiet: bool,
