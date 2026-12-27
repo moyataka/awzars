@@ -62,6 +62,28 @@ class CatalogTests(unittest.TestCase):
         # Only the action that grants the secret read counts, not its companions.
         self.assertIsNone(catalog.operation_exclusion("lambda/ListTags", ["lambda:ListTags"]))
 
+    def test_environment_user_data_and_bootstrap_argument_reads_are_excluded(self):
+        for operation, action in [
+            ("codebuild/BatchGetBuildBatches", "codebuild:BatchGetBuildBatches"),
+            ("sagemaker/DescribeTrainingJob", "sagemaker:DescribeTrainingJob"),
+            ("sagemaker/DescribeProcessingJob", "sagemaker:DescribeProcessingJob"),
+            ("sagemaker/DescribeTransformJob", "sagemaker:DescribeTransformJob"),
+            ("ec2/DescribeSpotFleetRequests", "ec2:DescribeSpotFleetRequests"),
+            ("ec2/DescribeSpotInstanceRequests", "ec2:DescribeSpotInstanceRequests"),
+            ("emr/ListBootstrapActions", "elasticmapreduce:ListBootstrapActions"),
+        ]:
+            self.assertEqual(catalog.EXCLUDED_OPERATIONS.get(operation), action, operation)
+            self.assertIsNotNone(catalog.operation_exclusion(operation, [action]), operation)
+
+    def test_the_rust_secret_read_actions_match_the_generator(self):
+        import re
+        source = (ROOT / "src/auth/aws/read_only/catalog.rs").read_text()
+        block = re.search(r"const SECRET_READ_ACTIONS: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
+        self.assertIsNotNone(block, "SECRET_READ_ACTIONS not found in catalog.rs")
+        actions = re.findall(r'"([^"]+)"', block.group(1))
+        self.assertEqual(len(actions), len(set(actions)), "duplicate entries in SECRET_READ_ACTIONS")
+        self.assertEqual(set(actions), set(catalog.EXCLUDED_OPERATIONS.values()))
+
     def test_encoding_is_valid_json_with_one_entry_per_line(self):
         import json
         pinned = catalog.refilter({
