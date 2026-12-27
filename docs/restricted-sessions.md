@@ -205,7 +205,7 @@ Service results are paginated; pass the returned `next_offset` to `--offset`
 for the next page. Operation details include the AWS CLI command and the mapped
 IAM actions.
 
-The catalog covers 7,774 operations in 400 AWS SDK service interfaces,
+The catalog covers 7,761 operations in 399 AWS SDK service interfaces,
 including DynamoDB data reads and Personalize recommendations. That count
 describes generated coverage, not a live test or a separate security review of
 every API. `aws-read` never issues one session with every catalog action.

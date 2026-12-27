@@ -26,7 +26,7 @@ pub struct OperationDescription {
 /// exclusion list (`catalog-excluded.json`) is not compiled in; `--check`
 /// covers it.
 #[cfg(test)]
-const CATALOG_SHA256: &str = "1921a97480f2cab6ba20e25a9b988853c7f13f9ea5a18c497d40ad2dd2392b06";
+const CATALOG_SHA256: &str = "8322923fea8ec4e2a9f1fc88e36ca20d4901542996851f9477c5b455eb718726";
 
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     serde_json::from_str(include_str!("catalog.json")).expect("validated built-in AWS read catalog")
@@ -271,6 +271,74 @@ mod tests {
                 assert!(
                     !["logs:Unmask", "cassandra:Select"].contains(&action.as_str()),
                     "{identifier}: {action}"
+                );
+            }
+        }
+    }
+
+    /// The IAM action that grants each operation excluded for returning
+    /// secrets (`EXCLUDED_OPERATIONS` in the generator). The catalog keeps no
+    /// actions for excluded operations, so they are listed here.
+    const SECRET_READ_ACTIONS: &[&str] = &[
+        "amplify:GetApp",
+        "amplify:GetBranch",
+        "amplify:ListApps",
+        "amplify:ListBranches",
+        "appconfig:GetConfiguration",
+        "appconfig:GetHostedConfigurationVersion",
+        "appconfig:GetLatestConfiguration",
+        "apprunner:DescribeService",
+        "autoscaling:DescribeLaunchConfigurations",
+        "batch:DescribeJobDefinitions",
+        "batch:DescribeJobs",
+        "chime:GetAttendee",
+        "chime:ListAttendees",
+        "cloudformation:GetTemplate",
+        "codebuild:BatchGetBuilds",
+        "codebuild:BatchGetProjects",
+        "codepipeline:GetJobDetails",
+        "codepipeline:GetThirdPartyJobDetails",
+        "cognito-idp:DescribeIdentityProvider",
+        "datazone:GetConnection",
+        "directconnect:DescribeVirtualInterfaces",
+        "ebs:GetSnapshotBlock",
+        "ec2:DescribeInstanceAttribute",
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:GetConsoleOutput",
+        "ec2:GetLaunchTemplateData",
+        "ec2:GetVpnConnectionDeviceSampleConfiguration",
+        "ecs:DescribeTaskDefinition",
+        "ecs:DescribeTasks",
+        "elasticbeanstalk:DescribeConfigurationSettings",
+        "emr-serverless:GetDashboardForJobRun",
+        "gamelift:GetComputeAccess",
+        "gamelift:GetInstanceAccess",
+        "geo:DescribeKey",
+        "kinesisvideo:GetIceServerConfig",
+        "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
+        "lambda:GetLayerVersion",
+        "lambda:ListFunctions",
+        "lambda:ListVersionsByFunction",
+        "managedblockchain:GetAccessor",
+        "mediapackage:DescribeChannel",
+        "mediapackage:ListChannels",
+        "payment-cryptography:GetParametersForExport",
+        "payment-cryptography:GetParametersForImport",
+        "snowball:GetJobManifest",
+        "snowball:GetJobUnlockCode",
+        "ssm:GetCommandInvocation",
+        "ssm:GetParameterHistory",
+        "ssm:ListCommandInvocations",
+    ];
+
+    #[test]
+    fn no_approved_operation_grants_the_action_of_a_secret_read() {
+        for (identifier, entry) in &CATALOG.operations {
+            for action in &entry.actions {
+                assert!(
+                    !SECRET_READ_ACTIONS.contains(&action.as_str()),
+                    "{identifier} grants {action}, the permission of an operation excluded for returning secrets"
                 );
             }
         }

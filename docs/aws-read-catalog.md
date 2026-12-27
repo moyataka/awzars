@@ -62,17 +62,22 @@ secret and stateful-operation exclusions apply to API names and IAM actions.
 Names alone never approve an operation. Examples rejected include SQS message
 receipt, agent/model execution, starting queries/jobs, certificate private-key
 export, temporary credential retrieval and secret values. Reads whose responses
-are known to carry credentials, keys, plaintext configuration (for example Lambda
-or ECS environment variables, EC2 user data) or raw data are excluded by name.
-Optional permissions that unlock more than the plain read, such as `logs:Unmask`,
-are never granted. This may exclude harmless operations too. Ordinary S3 reads
-exclude Object Lambda permissions.
+are known to carry credentials, keys, plaintext configuration (for example Lambda,
+ECS, Batch or CodeBuild environment variables, EC2 user data, CloudFormation
+templates or AppConfig data) or raw data are excluded. Each of these reads is
+listed with the IAM action that grants it, and any other operation that needs
+the same action is excluded as well, because its session policy would also
+allow the secret-returning API. For example, Compute Optimizer's
+`GetLambdaFunctionRecommendations` is excluded because it needs
+`lambda:ListFunctions`. Optional permissions that unlock more than the plain
+read, such as `logs:Unmask`, are never granted. This may exclude harmless
+operations too. Ordinary S3 reads exclude Object Lambda permissions.
 
 These exclusions are a reviewed best-effort filter, not a guarantee that no
 approved response contains a secret: many AWS reads return whatever the account
 stores. List only the operations a consumer needs in `aws_read_operations`.
 
-The current snapshot contains 7,774 approved operations across 400 SDK service
+The current snapshot contains 7,761 approved operations across 399 SDK service
 interfaces. This is generated catalog coverage, not manual review or live
 validation of each API. New AWS services and unclassified APIs fail closed until
 an explicit catalog update. Updates require review and regression tests.

@@ -53,6 +53,15 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("lambda/GetFunction", refiltered["excluded"])
         self.assertEqual(refiltered["services"], ["logs"])
 
+    def test_operations_sharing_the_action_of_a_secret_read_are_excluded(self):
+        recommendations = ["compute-optimizer:GetLambdaFunctionRecommendations", "lambda:ListFunctions"]
+        self.assertIsNotNone(catalog.operation_exclusion(
+            "compute-optimizer/GetLambdaFunctionRecommendations", recommendations))
+        for action in sorted(set(catalog.EXCLUDED_OPERATIONS.values())):
+            self.assertIsNotNone(catalog.operation_exclusion("other/GetData", [action]), action)
+        # Only the action that grants the secret read counts, not its companions.
+        self.assertIsNone(catalog.operation_exclusion("lambda/ListTags", ["lambda:ListTags"]))
+
     def test_encoding_is_valid_json_with_one_entry_per_line(self):
         import json
         pinned = catalog.refilter({
