@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `login` now turns off persistent AI consent when it saves a different role, as `configure` and the TUI do (#196).
 - `aws-read` session policies now explicitly deny the configured operation's actions on resources outside `aws_read_resources`, so a resource-based policy that grants the session directly no longer bypasses the list (#197). Upgrade note: the deny repeats the operation's actions, so a target close to the 2,048-character session policy limit may need a shorter `aws_read_resources` list; issuance fails with the existing error rather than truncating.
 - The `aws-read` catalog also excludes operations that return CodeBuild and SageMaker environment variables, EC2 Spot user data and EMR bootstrap arguments. Seven operations leave the catalog, which now holds 7,754 across 399 SDK service interfaces (#201).
+- The docs no longer describe `revoke-mcp` as permanent: editing `config.toml` can restore a revoked or paused grant. They now explain how to remove a profile's enrollment key so that an edit cannot restore its grants (#194).
 
 ## [1.1.0] - 2026-12-22
 

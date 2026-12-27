@@ -317,7 +317,7 @@ Pause issuance without deleting registrations:
 awzars --profile work set-mcp-access --enabled false
 ```
 
-Revoke one registration permanently:
+Revoke one registration:
 
 ```sh
 awzars --profile work revoke-mcp --client incident-agent
@@ -332,6 +332,24 @@ into a malformed state still loads, but that client is refused until it is
 revoked and enrolled again. `awzars lock` affects only normal
 access. Changes seen at the final authorization check stop delivery, but AWS
 sessions already issued keep their 15-minute expiry.
+
+Both commands change only `config.toml`: pausing removes
+`mcp_readonly_accessible = true` from the profile, and revoking deletes the
+client's grant entry. Issuance stays stopped only while the file is left that
+way. The enrollment key that signs grants stays in the OS keychain, so anyone
+who can edit `config.toml` as your OS user can undo either change. Adding
+`mcp_readonly_accessible = true` back, or putting back a saved copy of a revoked
+grant, makes that grant verify again without a new enrollment, and a client
+that still has its secret can get sessions again.
+
+To end a profile's grants so that no edit can bring them back, remove its
+enrollment key. `awzars delete-profile` does this, but it also deletes the
+profile, its saved credentials and browser session, and every MCP grant. To
+keep the profile, delete the OS keychain item with service `awzars` and account
+`<profile>:mcp_binding_key` instead. Every grant signed with the old key is then
+refused, including a restored copy, and the next `enroll-mcp` creates a new
+key. Revoke and enroll again each client you still want. There is no way to do
+this for one client only.
 
 ### Limits of the MCP model
 

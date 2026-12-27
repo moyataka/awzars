@@ -248,7 +248,10 @@ Written by `awzars enroll-mcp` and removed by `awzars revoke-mcp`. Each grant
 holds `target`, `capabilities`, `secret_verifier` and `binding`. The binding is
 an HMAC over the grant and the profile's source, lock and target settings,
 keyed by a per-profile item in the OS keyring. Do not edit or copy these
-entries by hand: a changed or copied grant fails authentication (exit code 12).
+entries by hand: a grant changed by hand, or copied onto another client name,
+fails authentication (exit code 12) or stops `config.toml` from loading. An
+unchanged copy put back under the same name verifies again; see
+[Pause and revoke](restricted-sessions.md#pause-and-revoke).
 A grant whose `binding` or `secret_verifier` is malformed still loads, so the
 rest of the file keeps working, but that client is always refused; revoke it
 and enroll it again. Changing a bound setting, such as the target's role or the
