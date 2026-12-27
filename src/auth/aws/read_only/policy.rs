@@ -98,29 +98,33 @@ impl ApprovedSessionPolicy {
         resources: &[super::ResourceArn],
     ) -> Result<Self> {
         let actions = operation.actions();
-        // Without configured resources the session covers the target account
-        // (the account statement below); with them, only those resources.
-        let allowed = if resources.is_empty() {
-            json!("*")
-        } else {
-            json!(resources
-                .iter()
-                .map(super::ResourceArn::as_str)
-                .collect::<Vec<_>>())
-        };
         let permitted_actions = actions
             .iter()
             .map(String::as_str)
             .chain(operation.requires_s3_decryption().then_some("kms:Decrypt"))
             .collect::<Vec<_>>();
         let mut statements = vec![
-            json!({"Effect":"Allow", "Action":actions, "Resource":allowed}),
+            json!({"Effect":"Allow", "Action":actions, "Resource":"*"}),
             json!({"Effect":"Deny", "NotAction":permitted_actions, "Resource":"*"}),
+        ];
+        // Without configured resources the session covers the target account
+        // (the account statement below). With them, this deny limits it to
+        // those resources, also against a resource-based policy that names
+        // the session itself as principal. kms:Decrypt keeps its own
+        // key-scoped statements below.
+        if !resources.is_empty() {
+            let resources = resources
+                .iter()
+                .map(super::ResourceArn::as_str)
+                .collect::<Vec<_>>();
+            statements.push(json!({"Effect":"Deny", "Action":actions, "NotResource":resources}));
+        }
+        statements.push(
             json!({"Effect":"Deny", "Action":"*", "Resource":"*", "Condition":{
                 "Null":{"aws:ResourceAccount":"false"},
                 "StringNotEquals":{"aws:ResourceAccount":scope.role().account()}
             }}),
-        ];
+        );
         if !operation.is_global() {
             statements.push(
                 json!({"Effect":"Deny", "Action":permitted_actions, "Resource":"*", "Condition":{
@@ -368,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_resources_replace_the_wildcard_allow() {
+    fn configured_resources_appear_once_behind_the_wildcard_allow() {
         let scope = ReadOnlyScope::new(
             RoleArn::try_from("arn:aws:iam::123456789012:role/Example".to_owned()).unwrap(),
             RegionName::try_from("ap-southeast-1".to_owned()).unwrap(),
@@ -378,20 +382,147 @@ mod tests {
             super::super::ResourceArn::try_from("arn:aws:s3:::example-bucket/*".to_owned())
                 .unwrap(),
         ];
-        let policy = ApprovedSessionPolicy::for_operation(
+        let operation: super::super::ApprovedAwsOperation = "s3/GetObject".parse().unwrap();
+        let policy = ApprovedSessionPolicy::for_operation(&operation, &scope, &resources).unwrap();
+        let document: serde_json::Value = serde_json::from_str(policy.as_str()).unwrap();
+        assert_eq!(
+            document["Statement"][0],
+            json!({"Effect":"Allow", "Action":operation.actions(), "Resource":"*"})
+        );
+        assert_eq!(
+            policy
+                .as_str()
+                .matches("arn:aws:s3:::example-bucket/*")
+                .count(),
+            1
+        );
+        assert!(policy.as_str().len() <= 2048);
+    }
+
+    fn example_scope() -> ReadOnlyScope {
+        ReadOnlyScope::new(
+            RoleArn::try_from("arn:aws:iam::123456789012:role/Example".to_owned()).unwrap(),
+            RegionName::try_from("ap-southeast-1".to_owned()).unwrap(),
+        )
+    }
+
+    fn resource_arns(arns: &[&str]) -> Vec<super::super::ResourceArn> {
+        arns.iter()
+            .map(|arn| super::super::ResourceArn::try_from((*arn).to_owned()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn configured_resources_are_explicitly_denied_for_other_resources() {
+        let scope = example_scope();
+        let arns = [
+            "arn:aws:s3:::example-bucket",
+            "arn:aws:s3:::example-bucket/*",
+        ];
+        let resources = resource_arns(&arns);
+        for name in ["s3/GetObject", "dynamodb/Query"] {
+            let operation: super::super::ApprovedAwsOperation = name.parse().unwrap();
+            let policy =
+                ApprovedSessionPolicy::for_operation(&operation, &scope, &resources).unwrap();
+            let document: serde_json::Value = serde_json::from_str(policy.as_str()).unwrap();
+            let statements = document["Statement"].as_array().unwrap();
+            assert_eq!(
+                statements[2],
+                json!({"Effect":"Deny", "Action":operation.actions(), "NotResource":arns}),
+                "{name}"
+            );
+        }
+        // kms:Decrypt is scoped to keys, not to the configured resources.
+        let object = ApprovedSessionPolicy::for_operation(
             &"s3/GetObject".parse().unwrap(),
             &scope,
             &resources,
         )
         .unwrap();
-        let document: serde_json::Value = serde_json::from_str(policy.as_str()).unwrap();
+        let document: serde_json::Value = serde_json::from_str(object.as_str()).unwrap();
+        let statements = document["Statement"].as_array().unwrap();
+        assert!(!statements[2]["Action"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("kms:Decrypt")));
+        assert!(statements.contains(&json!({
+            "Effect":"Deny", "Action":"kms:Decrypt",
+            "NotResource":"arn:aws:kms:ap-southeast-1:123456789012:key/*"
+        })));
+    }
+
+    #[test]
+    fn operation_policy_without_resources_is_unchanged() {
+        let policy = ApprovedSessionPolicy::for_operation(
+            &"dynamodb/Query".parse().unwrap(),
+            &example_scope(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(
-            document["Statement"][0]["Resource"],
-            json!([
-                "arn:aws:s3:::example-bucket",
-                "arn:aws:s3:::example-bucket/*"
-            ])
+            policy.as_str(),
+            concat!(
+                r#"{"Statement":["#,
+                r#"{"Action":["dynamodb:Query"],"Effect":"Allow","Resource":"*"},"#,
+                r#"{"Effect":"Deny","NotAction":["dynamodb:Query"],"Resource":"*"},"#,
+                r#"{"Action":"*","Condition":{"Null":{"aws:ResourceAccount":"false"},"#,
+                r#""StringNotEquals":{"aws:ResourceAccount":"123456789012"}},"#,
+                r#""Effect":"Deny","Resource":"*"},"#,
+                r#"{"Action":["dynamodb:Query"],"Condition":{"StringNotEquals":"#,
+                r#"{"aws:RequestedRegion":"ap-southeast-1"}},"Effect":"Deny","Resource":"*"}"#,
+                r#"],"Version":"2012-10-17"}"#
+            )
         );
-        assert!(policy.as_str().len() <= 2048);
+    }
+
+    #[test]
+    fn realistic_resource_lists_fit_the_sts_limit() {
+        let arns = [
+            "arn:aws:dynamodb:ap-southeast-1:123456789012:table/Orders",
+            "arn:aws:s3:::example-reports-bucket",
+            "arn:aws:s3:::example-reports-bucket/exports/*",
+            "arn:aws:s3:::example-audit-logs-bucket/AWSLogs/123456789012/*",
+            "arn:aws:logs:ap-southeast-1:123456789012:log-group:/aws/lambda/orders-api:*",
+            "arn:aws:logs:ap-southeast-1:123456789012:log-group:/aws/ecs/orders-worker:*",
+            "arn:aws:sqs:ap-southeast-1:123456789012:orders-events",
+            "arn:aws:sns:ap-southeast-1:123456789012:orders-alerts",
+        ];
+        let resources = resource_arns(&arns);
+        for name in ["dynamodb/Query", "s3/GetObject", "logs/GetLogEvents"] {
+            let policy = ApprovedSessionPolicy::for_operation(
+                &name.parse().unwrap(),
+                &example_scope(),
+                &resources,
+            )
+            .unwrap();
+            assert!(policy.as_str().len() <= 2048, "{name}");
+        }
+        // s3/GetObject has the largest policy; listing the ARNs a second
+        // time, in the allow, would push it over the limit.
+        let object = ApprovedSessionPolicy::for_operation(
+            &"s3/GetObject".parse().unwrap(),
+            &example_scope(),
+            &resources,
+        )
+        .unwrap();
+        assert!(object.as_str().len() + serde_json::to_string(&arns).unwrap().len() > 2048);
+    }
+
+    #[test]
+    fn oversized_resource_lists_fail_closed() {
+        let arns = (0..30)
+            .map(|index| format!("arn:aws:dynamodb:ap-southeast-1:123456789012:table/Table{index}"))
+            .collect::<Vec<_>>();
+        let resources = resource_arns(&arns.iter().map(String::as_str).collect::<Vec<_>>());
+        let error = ApprovedSessionPolicy::for_operation(
+            &"dynamodb/Query".parse().unwrap(),
+            &example_scope(),
+            &resources,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds the STS limit of 2048"),
+            "{error}"
+        );
     }
 }

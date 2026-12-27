@@ -240,7 +240,7 @@ The target name may contain letters, digits, `_` and `-`, up to 64 characters.
 | `region` | string | required | A concrete region in the `aws` partition. `*` is rejected. |
 | `capabilities` | list | required | Any of `s3-list-buckets`, `ec2-describe-instances`, `eks-describe-cluster`, `aws-read`. Unknown names fail to load. |
 | `aws_read_operations` | list of `service/ApiOperation` | empty | Catalog operations `aws-read` may use on this target. Empty allows none. No wildcards. |
-| `aws_read_resources` | list of ARNs | empty | Limits `aws-read` sessions to these resources. Empty means every resource in the target role's account. ARNs must be in that account. IAM wildcards inside the resource part are allowed; a bare `*` is not. |
+| `aws_read_resources` | list of ARNs | empty | Limits `aws-read` sessions to these resources: the session policy explicitly denies the operation's actions on any resource outside this list. Empty means every resource in the target role's account. ARNs must be in that account. IAM wildcards inside the resource part are allowed; a bare `*` is not. The deny repeats the operation's actions, so a long list can push the session policy over the STS 2,048-character limit; issuance then fails rather than truncating. |
 
 ### `read_only.clients.<name>`
 

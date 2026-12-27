@@ -176,9 +176,10 @@ overrides.
 | `eks-describe-cluster` | `eks:DescribeCluster`; clusters in the final role's account and configured region |
 | `aws-read` | The IAM actions mapped to one approved `--aws-operation` that the target lists in `aws_read_operations`, optionally limited by `aws_read_resources`. Requires explicit target and client opt-in. |
 
-Policies explicitly deny other actions, out-of-scope resources where supported,
-and other regions for regional capabilities. They must fit the STS
-2,048-character limit.
+Policies explicitly deny other actions, resources outside the EKS cluster
+pattern or a target's `aws_read_resources`, and other regions for regional
+capabilities. They must fit the STS 2,048-character limit; issuance fails if a
+policy is longer.
 
 Limits:
 
