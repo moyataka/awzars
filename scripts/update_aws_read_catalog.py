@@ -62,36 +62,67 @@ EXCLUDED_ACTIONS = {
     "cassandra:Select",  # Table-data read, also mapped to Keyspaces metadata calls.
 }
 # Reads whose responses are known to carry credentials, keys, plaintext
-# configuration values or raw data beyond what the operation name suggests.
+# configuration values or raw data beyond what the operation name suggests,
+# each with the IAM action that grants it. Any operation that needs one of
+# these actions is excluded too, because the session policy would allow the
+# secret-returning API through the same action.
 EXCLUDED_OPERATIONS = {
-    "amplify/GetApp", "amplify/GetBranch", "amplify/ListApps", "amplify/ListBranches",
-    "apprunner/DescribeService",
-    "batch/DescribeJobDefinitions",
-    "chime/GetAttendee", "chime/ListAttendees",
-    "chime-sdk-meetings/GetAttendee", "chime-sdk-meetings/ListAttendees",
-    "codebuild/BatchGetProjects",
-    "codepipeline/GetJobDetails", "codepipeline/GetThirdPartyJobDetails",
-    "cognito-idp/DescribeIdentityProvider",
-    "datazone/GetConnection",
-    "directconnect/DescribeVirtualInterfaces",
-    "ebs/GetSnapshotBlock",
-    "ec2/DescribeInstanceAttribute", "ec2/GetConsoleOutput",
-    "ec2/GetVpnConnectionDeviceSampleConfiguration",
-    "ecs/DescribeTaskDefinition",
-    "elasticbeanstalk/DescribeConfigurationSettings",
-    "emr-serverless/GetDashboardForJobRun",
-    "gamelift/GetComputeAccess", "gamelift/GetInstanceAccess",
-    "kinesis-video-signaling/GetIceServerConfig",
-    "lambda/GetFunction", "lambda/GetFunctionConfiguration", "lambda/ListFunctions",
-    "lambda/ListVersionsByFunction",
-    "location/DescribeKey",
-    "managedblockchain/GetAccessor",
-    "mediapackage/DescribeChannel", "mediapackage/ListChannels",
-    "payment-cryptography/GetParametersForExport",
-    "payment-cryptography/GetParametersForImport",
-    "snowball/GetJobManifest", "snowball/GetJobUnlockCode",
-    "ssm/GetCommandInvocation", "ssm/GetParameterHistory", "ssm/ListCommandInvocations",
+    "amplify/GetApp": "amplify:GetApp",
+    "amplify/GetBranch": "amplify:GetBranch",
+    "amplify/ListApps": "amplify:ListApps",
+    "amplify/ListBranches": "amplify:ListBranches",
+    # AppConfig reads return the plaintext configuration.
+    "appconfig/GetConfiguration": "appconfig:GetConfiguration",
+    "appconfig/GetHostedConfigurationVersion": "appconfig:GetHostedConfigurationVersion",
+    "appconfigdata/GetLatestConfiguration": "appconfig:GetLatestConfiguration",
+    "apprunner/DescribeService": "apprunner:DescribeService",
+    "autoscaling/DescribeLaunchConfigurations": "autoscaling:DescribeLaunchConfigurations",  # EC2 user data.
+    "batch/DescribeJobDefinitions": "batch:DescribeJobDefinitions",
+    "batch/DescribeJobs": "batch:DescribeJobs",  # Container environment variables.
+    "chime/GetAttendee": "chime:GetAttendee",
+    "chime/ListAttendees": "chime:ListAttendees",
+    "chime-sdk-meetings/GetAttendee": "chime:GetAttendee",
+    "chime-sdk-meetings/ListAttendees": "chime:ListAttendees",
+    "cloudformation/GetTemplate": "cloudformation:GetTemplate",  # Template bodies can hold secrets.
+    "codebuild/BatchGetBuilds": "codebuild:BatchGetBuilds",  # Build environment variables.
+    "codebuild/BatchGetProjects": "codebuild:BatchGetProjects",
+    "codepipeline/GetJobDetails": "codepipeline:GetJobDetails",
+    "codepipeline/GetThirdPartyJobDetails": "codepipeline:GetThirdPartyJobDetails",
+    "cognito-idp/DescribeIdentityProvider": "cognito-idp:DescribeIdentityProvider",
+    "datazone/GetConnection": "datazone:GetConnection",
+    "directconnect/DescribeVirtualInterfaces": "directconnect:DescribeVirtualInterfaces",
+    "ebs/GetSnapshotBlock": "ebs:GetSnapshotBlock",
+    "ec2/DescribeInstanceAttribute": "ec2:DescribeInstanceAttribute",
+    "ec2/DescribeLaunchTemplateVersions": "ec2:DescribeLaunchTemplateVersions",  # EC2 user data.
+    "ec2/GetConsoleOutput": "ec2:GetConsoleOutput",
+    "ec2/GetLaunchTemplateData": "ec2:GetLaunchTemplateData",  # EC2 user data.
+    "ec2/GetVpnConnectionDeviceSampleConfiguration": "ec2:GetVpnConnectionDeviceSampleConfiguration",
+    "ecs/DescribeTaskDefinition": "ecs:DescribeTaskDefinition",
+    "ecs/DescribeTasks": "ecs:DescribeTasks",  # Container override environment variables.
+    "elasticbeanstalk/DescribeConfigurationSettings": "elasticbeanstalk:DescribeConfigurationSettings",
+    "emr-serverless/GetDashboardForJobRun": "emr-serverless:GetDashboardForJobRun",
+    "gamelift/GetComputeAccess": "gamelift:GetComputeAccess",
+    "gamelift/GetInstanceAccess": "gamelift:GetInstanceAccess",
+    "kinesis-video-signaling/GetIceServerConfig": "kinesisvideo:GetIceServerConfig",
+    "lambda/GetFunction": "lambda:GetFunction",
+    "lambda/GetFunctionConfiguration": "lambda:GetFunctionConfiguration",
+    "lambda/GetLayerVersion": "lambda:GetLayerVersion",  # Layer code download link.
+    "lambda/GetLayerVersionByArn": "lambda:GetLayerVersion",  # Layer code download link.
+    "lambda/ListFunctions": "lambda:ListFunctions",
+    "lambda/ListVersionsByFunction": "lambda:ListVersionsByFunction",
+    "location/DescribeKey": "geo:DescribeKey",
+    "managedblockchain/GetAccessor": "managedblockchain:GetAccessor",
+    "mediapackage/DescribeChannel": "mediapackage:DescribeChannel",
+    "mediapackage/ListChannels": "mediapackage:ListChannels",
+    "payment-cryptography/GetParametersForExport": "payment-cryptography:GetParametersForExport",
+    "payment-cryptography/GetParametersForImport": "payment-cryptography:GetParametersForImport",
+    "snowball/GetJobManifest": "snowball:GetJobManifest",
+    "snowball/GetJobUnlockCode": "snowball:GetJobUnlockCode",
+    "ssm/GetCommandInvocation": "ssm:GetCommandInvocation",
+    "ssm/GetParameterHistory": "ssm:GetParameterHistory",
+    "ssm/ListCommandInvocations": "ssm:ListCommandInvocations",
 }
+SECRET_READ_ACTIONS = set(EXCLUDED_OPERATIONS.values())
 # Optional permissions that AWS lists for an operation but that unlock more
 # than the plain read. They are never granted.
 DROPPED_ACTIONS = {
@@ -137,7 +168,8 @@ def exclusion(action, document):
 def operation_exclusion(identifier, permissions):
     name = identifier.split("/", 1)[1]
     if identifier in EXCLUDED_OPERATIONS or SENSITIVE.search(name) or any(
-        action in EXCLUDED_ACTIONS or SENSITIVE.search(action) for action in permissions
+        action in EXCLUDED_ACTIONS or action in SECRET_READ_ACTIONS or SENSITIVE.search(action)
+        for action in permissions
     ):
         return "credentials_secrets_or_stateful_read"
     if not name.startswith(READ_FAMILIES) and identifier not in REVIEWED_OPERATIONS:
