@@ -166,6 +166,26 @@ fn build_region_provider(profile_region: Option<String>) -> RegionProviderChain 
         .or_else(Region::new("us-east-1"))
 }
 
+/// STS client for `AssumeRoleWithSAML`, built from the resolved region only.
+///
+/// Region honours the awzars profile first, then the AWS default chain, then
+/// a us-east-1 fallback (see `build_region_provider`). Nothing else is loaded
+/// from the environment or the shared config file: an endpoint override there
+/// (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_STS`, `endpoint_url`, `[services]`)
+/// would send the SAML assertion to that host. The call is unsigned, so the
+/// client needs no credentials.
+async fn saml_sts_client(profile_region: Option<String>) -> aws_sdk_sts::Client {
+    let region = build_region_provider(profile_region)
+        .region()
+        .await
+        .unwrap_or_else(|| Region::new("us-east-1"));
+    let config = aws_sdk_sts::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .region(region)
+        .build();
+    aws_sdk_sts::Client::from_conf(config)
+}
+
 /// Exchange a SAML assertion for AWS credentials
 pub async fn exchange_saml_for_credentials(
     saml_assertion: &str,
@@ -175,14 +195,7 @@ pub async fn exchange_saml_for_credentials(
     profile_region: Option<String>,
     session_policy: Option<&SessionPolicy>,
 ) -> Result<CredentialProcessOutput> {
-    // Region honours the awzars profile first, then the AWS default chain,
-    // then a us-east-1 fallback (see `build_region_provider`). Previously this
-    // used `load_defaults`, which ignored the awzars profile region entirely.
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(build_region_provider(profile_region))
-        .load()
-        .await;
-    let sts_client = aws_sdk_sts::Client::new(&config);
+    let sts_client = saml_sts_client(profile_region).await;
 
     exchange_with_client(
         &sts_client,
@@ -348,6 +361,103 @@ mod tests {
             elapsed < Duration::from_millis(900),
             "IMDS region lookup took {:?}",
             elapsed
+        );
+    }
+
+    /// Stops a request just before it is sent and records its URI.
+    #[derive(Debug)]
+    struct StopBeforeSending(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+    impl aws_sdk_sts::config::Intercept for StopBeforeSending {
+        fn name(&self) -> &'static str {
+            "StopBeforeSending"
+        }
+
+        fn read_before_transmit(
+            &self,
+            context: &aws_sdk_sts::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
+            _: &aws_sdk_sts::config::RuntimeComponents,
+            _: &mut aws_sdk_sts::config::ConfigBag,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            *self.0.lock().unwrap() = Some(context.request().uri().to_string());
+            Err("stopped before sending".into())
+        }
+    }
+
+    /// Endpoint overrides in the environment or the shared config file do not
+    /// redirect the SAML exchange (#192). Runs in child processes so setting
+    /// the variables cannot race with other tests. The child reads its case
+    /// from `CASE`; no request leaves the process.
+    #[tokio::test]
+    async fn saml_exchange_ignores_configured_endpoint_overrides() {
+        const CASE: &str = "AWZARS_SAML_ENDPOINT_TEST";
+        const OVERRIDE: &str = "http://127.0.0.1:9";
+        const VARIABLES: [&str; 4] = [
+            "AWS_ENDPOINT_URL",
+            "AWS_ENDPOINT_URL_STS",
+            "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+            "AWS_PROFILE",
+        ];
+        if std::env::var_os(CASE).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let empty_file = directory.path().join("empty");
+            std::fs::write(&empty_file, "").unwrap();
+            let config_file = directory.path().join("config");
+            std::fs::write(
+                &config_file,
+                format!(
+                    "[default]\nendpoint_url = {OVERRIDE}\nservices = redirect\n\n\
+                     [services redirect]\nsts =\n  endpoint_url = {OVERRIDE}\n"
+                ),
+            )
+            .unwrap();
+            for (case, config, endpoint) in [
+                ("environment", &empty_file, Some(OVERRIDE)),
+                ("config-file", &config_file, None),
+            ] {
+                // Re-runs this test binary itself, not an external program.
+                let test_binary = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
+                let mut command = std::process::Command::new(test_binary);
+                command
+                    .args([
+                        "--exact",
+                        "auth::aws::sts::tests::saml_exchange_ignores_configured_endpoint_overrides",
+                    ])
+                    .env(CASE, case)
+                    .env("AWS_CONFIG_FILE", config);
+                for variable in VARIABLES {
+                    command.env_remove(variable);
+                }
+                if let Some(endpoint) = endpoint {
+                    command
+                        .env("AWS_ENDPOINT_URL", endpoint)
+                        .env("AWS_ENDPOINT_URL_STS", endpoint);
+                }
+                let output = command.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{case}: {} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        let uri = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let client = super::saml_sts_client(Some("eu-west-1".into())).await;
+        let result = client
+            .assume_role_with_saml()
+            .role_arn("arn:aws:iam::123456789012:role/Test")
+            .principal_arn("arn:aws:iam::123456789012:saml-provider/Test")
+            .saml_assertion("test-saml-assertion")
+            .customize()
+            .interceptor(StopBeforeSending(uri.clone()))
+            .send()
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            uri.lock().unwrap().as_deref(),
+            Some("https://sts.eu-west-1.amazonaws.com/")
         );
     }
 
