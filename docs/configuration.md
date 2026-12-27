@@ -210,7 +210,8 @@ its keys.
 `awzars unlock --allow-ai`. It is ignored while the profile has a password lock;
 a locked profile always needs `unlock --allow-ai` in the session. awzars sets
 it back to `false` when a password lock is set or removed, when the TUI clones
-the profile, and when `configure` or the TUI changes its tenant, app or role.
+the profile, when `configure` or the TUI changes its tenant, app or role, and
+when `login` saves a role you picked from the list.
 `login --azure-tenant`, `--azure-app` or `--role-arn` asks for consent again
 instead of using it. The TUI will not turn it on while running under an AI
 agent.

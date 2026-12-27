@@ -811,8 +811,13 @@ pub async fn execute(args: &Args) -> Result<()> {
     // credential-process calls don't fail with "role_arn not set" (or keep
     // failing on a configured role that went missing, if the user agreed).
     if persistence.save_role {
-        if let Err(e) = persist_picked_role(&args.profile, &outcome.role_arn) {
-            tracing::warn!("Could not save picked role to profile config: {}", e);
+        match persist_picked_role(&args.profile, &outcome.role_arn) {
+            Ok(cleared) => {
+                if let Some(notice) = consent_notice(cleared, args.quiet) {
+                    eprintln!("{notice}");
+                }
+            }
+            Err(e) => tracing::warn!("Could not save picked role to profile config: {}", e),
         }
     }
 
@@ -840,6 +845,13 @@ async fn lock_and_recheck(
 /// same role. Otherwise the role picked here replaces them.
 fn reuse_after_role_pick(configured_role: Option<&str>, picked_role: &str) -> bool {
     configured_role == Some(picked_role)
+}
+
+/// The notice to print when saving the picked role turned off persistent AI
+/// consent, unless `--quiet`. Same wording as `configure`.
+fn consent_notice(cleared: bool, quiet: bool) -> Option<&'static str> {
+    (cleared && !quiet)
+        .then_some("Persistent AI consent was turned off because the tenant, app or role changed.")
 }
 
 /// The role ARN currently saved in the profile's configuration.
@@ -873,12 +885,19 @@ fn output_credentials(
 /// config.toml is read and written under the config update lock and only
 /// `role_arn` changes, so a `revoke-mcp`, `configure` or TUI save running
 /// at the same moment cannot be overwritten by this one.
-fn persist_picked_role(profile_name: &str, role_arn: &str) -> Result<()> {
+///
+/// A role change turns off persistent AI consent, as `configure` and the
+/// TUI do; returns `true` when it did.
+fn persist_picked_role(profile_name: &str, role_arn: &str) -> Result<bool> {
     let _update_guard = super::mcp_client::management_update_guard()?;
     let mut config = Config::load()?;
     let profile = config.get_profile_mut(profile_name)?;
+    let prev = profile.clone();
     profile.role_arn = Some(role_arn.to_string());
-    config.save()
+    let consent_cleared =
+        crate::config::cleanup::drop_ai_consent_on_identity_change(&prev, profile);
+    config.save()?;
+    Ok(consent_cleared)
 }
 
 /// Save the "Stay logged in?" answer onto the profile as it is on disk now,
@@ -1800,6 +1819,73 @@ mod tests {
             std::fs::read(config::config_file().unwrap()).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn saving_a_different_picked_role_turns_off_persistent_ai_consent() {
+        const DIRECTORY: &str = "AWZARS_LOGIN_ROLE_CONSENT_TEST";
+        let Ok(directory) = std::env::var(DIRECTORY) else {
+            // The config directory override is process-wide, so the test
+            // body runs in a child process with its own directory.
+            let directory = tempfile::tempdir().unwrap();
+            // Re-runs this test binary itself, not an external program.
+            let test_binary = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
+            let output = std::process::Command::new(test_binary)
+                .args([
+                    "--exact",
+                    "cli::commands::login::tests::saving_a_different_picked_role_turns_off_persistent_ai_consent",
+                ])
+                .env(DIRECTORY, directory.path())
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        config::set_config_dir_override(&directory).unwrap();
+        const CONFIGURED: &str = "arn:aws:iam::111111111111:role/Configured";
+        const PICKED: &str = "arn:aws:iam::111111111111:role/Picked";
+        let mut no_role = crate::config::Profile::new(crate::config::AzureConfig::new(
+            "11111111-2222-3333-4444-aaaaaaaaaaaa",
+            "https://signin.aws.amazon.com/saml",
+        ));
+        no_role.allow_ai = true;
+        let mut with_role = no_role.clone();
+        with_role.role_arn = Some(CONFIGURED.into());
+        let mut config = Config::default();
+        config.set_profile("same", with_role.clone());
+        config.set_profile("moved", with_role);
+        config.set_profile("unset", no_role);
+        config.save().unwrap();
+
+        assert!(!persist_picked_role("same", CONFIGURED).unwrap());
+        assert!(persist_picked_role("moved", PICKED).unwrap());
+        assert!(persist_picked_role("unset", PICKED).unwrap());
+
+        let on_disk = Config::load().unwrap();
+        assert!(on_disk.get_profile("same").unwrap().allow_ai);
+        for name in ["moved", "unset"] {
+            let profile = on_disk.get_profile(name).unwrap();
+            assert_eq!(profile.role_arn.as_deref(), Some(PICKED), "{name}");
+            assert!(!profile.allow_ai, "{name}: consent kept after role change");
+        }
+    }
+
+    #[test]
+    fn consent_notice_prints_only_when_cleared_and_not_quiet() {
+        assert_eq!(
+            consent_notice(true, false),
+            Some("Persistent AI consent was turned off because the tenant, app or role changed.")
+        );
+        assert_eq!(consent_notice(true, true), None);
+        assert_eq!(consent_notice(false, false), None);
+        assert_eq!(consent_notice(false, true), None);
     }
 
     #[test]
