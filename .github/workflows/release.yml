@@ -107,7 +107,7 @@ jobs:
           retention-days: 7
       - name: cargo test
         run: cargo test --all-targets --locked
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
@@ -155,7 +155,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           version: 0.17.0
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         if: runner.os == 'Linux'
         with:
           tool: cargo-zigbuild@0.23.4
