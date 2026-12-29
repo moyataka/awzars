@@ -14,7 +14,8 @@ categories = ["command-line-utilities", "authentication"]
 [dependencies]
 # Async runtime — explicitly trimmed feature set. We do not use tokio::process
 # or tokio::signal directly; transitive deps that need them pull them in via
-# their own feature spec.
+# their own feature spec. No "parking_lot" either: it only swaps tokio's
+# internal locks, and from tokio 1.55 it needs Rust 1.95.
 tokio = { version = "1.40", default-features = false, features = [
     "rt-multi-thread",
     "macros",
@@ -24,7 +25,6 @@ tokio = { version = "1.40", default-features = false, features = [
     "io-std",
     "sync",
     "fs",
-    "parking_lot",
 ] }
 
 # CLI argument parsing
