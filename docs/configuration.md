@@ -128,6 +128,9 @@ and is dropped on the next save.
 | `azure` | table | required | `configure`, TUI | Azure sign-in settings; see [below](#azure-table). |
 | `role_arn` | string | unset | `configure`, TUI, `login` | The role to request. `login` uses it unless `--role-arn` is given. `credential-process` requires it. |
 | `region` | string | unset | TUI | Region for the STS call. If unset, the AWS SDK's own region sources are tried, then `us-east-1`. |
+| `sts_endpoint` | string | unset | hand edit | STS endpoint for the SAML exchange, such as an interface VPC endpoint name. Requires `region`. See [STS endpoint](#sts-endpoint). |
+| `sts_use_fips` | bool | unset (`false`) | hand edit | Send the SAML exchange to the FIPS STS endpoint. Cannot be combined with `sts_endpoint`. |
+| `sts_use_dual_stack` | bool | unset (`false`) | hand edit | Send the SAML exchange to the dual-stack (IPv4 and IPv6) STS endpoint. Cannot be combined with `sts_endpoint`. |
 | `remember_me` | bool | unset | `configure`, `login`, TUI | Keep the browser session between sign-ins. See [remember_me](#remember_me). |
 | `headless` | bool | unset (`true` for `credential-process`) | TUI | Used by `credential-process` only. `false` makes refreshes open a visible browser. |
 | `no_sandbox` | bool | unset (`false`) | TUI | Start Chrome with its sandbox disabled. Needed when running as root. `login --no-sandbox` and `credential-process --no-sandbox` also turn it on. |
@@ -215,6 +218,51 @@ when `login` saves a role you picked from the list.
 `login --azure-tenant`, `--azure-app` or `--role-arn` asks for consent again
 instead of using it. The TUI will not turn it on while running under an AI
 agent.
+
+### STS endpoint
+
+By default the SAML exchange (`AssumeRoleWithSAML`) goes to the regional STS
+endpoint, `https://sts.<region>.amazonaws.com`. awzars ignores endpoint, FIPS
+and dual-stack settings in the environment and the AWS config file for this
+call. Only the three `sts_*` keys of the awzars profile change it.
+
+If your network reaches STS through an interface VPC endpoint with private DNS,
+you need none of these keys: the standard regional hostname already resolves
+to the endpoint's private addresses. See
+[Access AWS services through AWS PrivateLink](https://docs.aws.amazon.com/vpc/latest/privatelink/privatelink-access-aws-services.html).
+Set `sts_endpoint` only when that name does not resolve privately and the
+public endpoint is blocked:
+
+```toml
+[profiles.work]
+region = "eu-west-1"
+sts_endpoint = "https://vpce-0123456789abcdef0-abcd1234.sts.eu-west-1.vpce.amazonaws.com"
+```
+
+`login` and `credential-process` check the value before any browser starts and
+stop with a configuration error if it breaks a rule:
+
+- It must start with `https://` and have no user name, password, path, query
+  or fragment. A port other than 443 is rejected.
+- `region` must be set in the profile. Without it awzars cannot tell which
+  hosts are valid.
+- The host must be an STS endpoint for that region: `sts.<region>.amazonaws.com`,
+  `sts-fips.<region>.amazonaws.com`, the dual-stack names
+  `sts.<region>.api.aws` and `sts-fips.<region>.api.aws`, or an interface VPC
+  endpoint name for the `sts` or `sts-fips` service, regional
+  (`vpce-<id>-<suffix>.sts.<region>.vpce.amazonaws.com`) or zonal
+  (`vpce-<id>-<suffix>-<zone>.sts.<region>.vpce.amazonaws.com`). For China
+  regions the regional, FIPS and dual-stack names end in `amazonaws.com.cn`
+  and `api.amazonwebservices.com.cn`; VPC endpoint names are not accepted
+  there.
+- It cannot be combined with `sts_use_fips = true` or
+  `sts_use_dual_stack = true`. Put the FIPS or dual-stack host in
+  `sts_endpoint` instead.
+
+`sts_use_fips` and `sts_use_dual_stack` work without `sts_endpoint`: the AWS
+SDK then picks the FIPS or dual-stack name for the region. The TUI does not
+show these keys and keeps them when it saves the profile, and so does
+`configure`. Restricted read-only sessions do not use them.
 
 ## `read_only`
 

@@ -239,6 +239,9 @@ impl ConfigManager {
                     profile.lock_ai_markers = prev.lock_ai_markers.clone();
                     profile.read_only = prev.read_only.clone();
                     profile.mcp_readonly_accessible = prev.mcp_readonly_accessible;
+                    profile.sts_endpoint = prev.sts_endpoint.clone();
+                    profile.sts_use_fips = prev.sts_use_fips;
+                    profile.sts_use_dual_stack = prev.sts_use_dual_stack;
                 }
 
                 // Persistent AI consent must come from a human. When this TUI
