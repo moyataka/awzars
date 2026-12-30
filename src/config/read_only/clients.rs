@@ -423,16 +423,9 @@ impl Profile {
         {
             return Err(AwzarsError::McpAuthentication);
         }
-        let request = match (capability, operation) {
-            (ReadOnlyCapability::AwsRead, Some(operation)) => {
-                access.authorize_operation(target, operation)
-            }
-            (ReadOnlyCapability::AwsRead, None) | (_, Some(_)) => {
-                Err(AwzarsError::McpAuthentication)
-            }
-            (_, None) => access.authorize(target, capability),
-        }
-        .map_err(|_| AwzarsError::McpAuthentication)?;
+        let request = self
+            .authorize_read_only(profile_name, target, capability, operation)
+            .map_err(|_| AwzarsError::McpAuthentication)?;
         Ok(AuthenticatedMcpRequest {
             profile_name,
             profile: self,

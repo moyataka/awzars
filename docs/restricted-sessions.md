@@ -165,9 +165,11 @@ Each request issues a fresh final session. Source credentials may use the
 existing source cache and refresh flow, except with `--client`, which uses only
 the stored source credentials and never starts a sign-in. Final credentials
 never enter that cache. A failure returns an error, never unrestricted
-credentials. The final STS client uses the explicit source credentials and the
-configured region, without loading AWS profile, credential or endpoint
-overrides.
+credentials. The final STS client uses the explicit source credentials and
+the awzars profile's [STS settings](configuration.md#sts-endpoint). It ignores
+environment and shared AWS configuration overrides. An explicit endpoint
+changes where AWS issues the session and records the event in CloudTrail.
+The target still determines which regional resources the session can access.
 
 | Capability | AWS permission and scope |
 |---|---|

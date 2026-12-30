@@ -3,7 +3,7 @@ use crate::auth::mcp::McpClientName;
 use crate::config::AuthorizedReadOnlyRequest;
 use crate::credential_process::protocol::CredentialProcessOutput;
 use crate::error::{AwzarsError, Result};
-use aws_sdk_sts::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_sts::config::{Credentials, Region};
 use aws_sdk_sts::error::ProvideErrorMetadata;
 use std::time::Duration;
 
@@ -101,9 +101,9 @@ fn client_configuration(
 ) -> Result<aws_sdk_sts::config::Builder> {
     validate_temporary_credentials(source)?;
     // Do not load AWS profiles, endpoint overrides or ambient credentials.
-    Ok(aws_sdk_sts::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new(request.scope().region().as_str().to_owned()))
+    Ok(request
+        .sts_endpoint
+        .client_configuration(Region::new(request.scope().region().as_str().to_owned()))
         .credentials_provider(Credentials::new(
             source.access_key_id.clone(),
             source.secret_access_key.clone(),
@@ -123,22 +123,24 @@ async fn issue_with_client(
     request: &AuthorizedReadOnlyRequest,
     session_name: &str,
 ) -> Result<ReadOnlyCredentials> {
-    let response = client
+    let exchange = client
         .assume_role()
         .role_arn(request.scope().role().as_str())
         .role_session_name(session_name)
         .duration_seconds(SESSION_DURATION_SECONDS)
-        .policy(request.policy().as_str())
-        .send()
-        .await
-        .map_err(|error| {
-            let code = error.code().map(super::super::sts::sanitize_aws_error_code);
-            AwzarsError::AwsSts(format!(
-                "Restricted AssumeRole failed: {}",
-                code.as_deref()
-                    .unwrap_or("STS request failed or returned an unreadable response")
-            ))
-        })?;
+        .policy(request.policy().as_str());
+    #[cfg(test)]
+    let exchange = exchange
+        .customize()
+        .interceptor(crate::auth::aws::test_support::CaptureStsRequest);
+    let response = exchange.send().await.map_err(|error| {
+        let code = error.code().map(super::super::sts::sanitize_aws_error_code);
+        AwzarsError::AwsSts(format!(
+            "Restricted AssumeRole failed: {}",
+            code.as_deref()
+                .unwrap_or("STS request failed or returned an unreadable response")
+        ))
+    })?;
     let credentials = response.credentials.ok_or_else(|| {
         AwzarsError::AwsSts("Restricted AssumeRole returned no credentials".into())
     })?;

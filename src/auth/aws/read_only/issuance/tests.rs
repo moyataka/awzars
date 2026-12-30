@@ -1,7 +1,7 @@
 use super::*;
 use crate::auth::aws::read_only::ReadOnlyCapability;
-use crate::auth::aws::test_support::{future_expiration, serve_once, Request};
-use crate::config::ReadOnlyAccess;
+use crate::auth::aws::test_support::{capture_sts_request, future_expiration, serve_once, Request};
+use crate::config::{Profile, ReadOnlyAccess};
 
 pub(crate) async fn issue_mock(
     request: &AuthorizedReadOnlyRequest,
@@ -74,6 +74,87 @@ fn source_credentials() -> CredentialProcessOutput {
     CredentialProcessOutput::new("SOURCE-KEY", "source-secret")
         .with_session_token("source-token")
         .with_expiration(future_expiration())
+}
+
+#[tokio::test]
+async fn profile_endpoint_controls_issuance_but_the_target_controls_access() {
+    let mut profile = Profile {
+        region: Some("eu-west-1".into()),
+        read_only: Some(
+            toml::from_str(
+                r#"
+            [targets.workload]
+            role_arn = "arn:aws:iam::123456789012:role/Workload"
+            region = "us-east-1"
+            capabilities = ["ec2-describe-instances"]
+        "#,
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let authorize = |profile: &Profile| {
+        profile.authorize_read_only(
+            "work",
+            &"workload".parse().unwrap(),
+            ReadOnlyCapability::Ec2DescribeInstances,
+            None,
+        )
+    };
+    let original = authorize(&profile).unwrap();
+    assert!(original
+        .policy()
+        .as_str()
+        .contains(r#""aws:RequestedRegion":"us-east-1""#));
+    let private = "https://vpce-099deb00b40f00e22-lj2wisx3.sts.eu-west-1.vpce.amazonaws.com";
+    for (endpoint, fips, dual_stack, destination, signing_region) in [
+        (
+            None,
+            false,
+            false,
+            "https://sts.us-east-1.amazonaws.com",
+            "us-east-1",
+        ),
+        (
+            None,
+            true,
+            false,
+            "https://sts-fips.us-east-1.amazonaws.com",
+            "us-east-1",
+        ),
+        (
+            None,
+            false,
+            true,
+            "https://sts.us-east-1.api.aws",
+            "us-east-1",
+        ),
+        (
+            None,
+            true,
+            true,
+            "https://sts-fips.us-east-1.api.aws",
+            "us-east-1",
+        ),
+        (Some(private), false, false, private, "eu-west-1"),
+    ] {
+        profile.sts_endpoint = endpoint.map(str::to_owned);
+        profile.sts_use_fips = Some(fips);
+        profile.sts_use_dual_stack = Some(dual_stack);
+        let request = authorize(&profile).unwrap();
+        assert_eq!(request.policy().as_str(), original.policy().as_str());
+        let sent = capture_sts_request(issue_credentials(&request, source_credentials())).await;
+        assert_eq!(sent.uri, format!("{destination}/"));
+        assert_eq!(sent.signing_region.as_deref(), Some(signing_region));
+    }
+    profile.sts_endpoint = Some("https://sts.us-east-1.amazonaws.com".into());
+    assert!(authorize(&profile).is_err());
+    profile.region = Some("cn-north-1".into());
+    profile.sts_endpoint = Some("https://sts.cn-north-1.amazonaws.com.cn".into());
+    assert!(authorize(&profile)
+        .unwrap_err()
+        .to_string()
+        .contains("partition"));
 }
 
 async fn exchange(body: &str, status: &str) -> (Result<ReadOnlyCredentials>, Request) {

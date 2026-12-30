@@ -88,16 +88,16 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<super::ReadOnlyAccess>,
 
-    /// HTTPS URL of the AWS STS endpoint for the SAML exchange, such as an
+    /// HTTPS URL of the AWS STS endpoint for sign-in and read-only sessions, such as an
     /// interface VPC endpoint name. Needs `region`. Checked before sign-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sts_endpoint: Option<String>,
 
-    /// Use the FIPS STS endpoint for the SAML exchange.
+    /// Use the FIPS STS endpoint for sign-in and read-only sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sts_use_fips: Option<bool>,
 
-    /// Use the dual-stack (IPv4 and IPv6) STS endpoint for the SAML exchange.
+    /// Use the dual-stack (IPv4 and IPv6) STS endpoint for sign-in and read-only sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sts_use_dual_stack: Option<bool>,
 }
@@ -160,14 +160,21 @@ impl Profile {
             })
     }
 
-    /// Check the stored STS endpoint settings before a browser sign-in, so a
-    /// hand-edited `sts_endpoint` that is not an AWS STS endpoint for the
-    /// profile's region never receives the SAML assertion.
     pub fn saml_endpoint_settings(
         &self,
         profile_name: &str,
     ) -> Result<crate::auth::aws::sts::SamlEndpointSettings> {
-        crate::auth::aws::sts::SamlEndpointSettings::new(
+        self.sts_endpoint_settings(profile_name)
+    }
+
+    /// Check the stored STS endpoint settings before a browser sign-in, so a
+    /// hand-edited `sts_endpoint` that is not an AWS STS endpoint for the
+    /// profile's region never receives the SAML assertion.
+    pub fn sts_endpoint_settings(
+        &self,
+        profile_name: &str,
+    ) -> Result<crate::auth::aws::sts::StsEndpointSettings> {
+        crate::auth::aws::sts::StsEndpointSettings::new(
             self.region.as_deref(),
             self.sts_endpoint.as_deref(),
             self.sts_use_fips,
@@ -397,10 +404,10 @@ mod tests {
     #[test]
     fn invalid_sts_settings_are_a_config_error_naming_the_profile() {
         let mut profile = profile_with_app_id_uri("https://signin.aws.amazon.com/saml");
-        assert!(profile.saml_endpoint_settings("work").is_ok());
+        assert!(profile.sts_endpoint_settings("work").is_ok());
         profile.region = Some("eu-west-1".into());
         profile.sts_endpoint = Some("https://sts.eu-west-1.amazonaws.com.evil.example".into());
-        let error = profile.saml_endpoint_settings("work").unwrap_err();
+        let error = profile.sts_endpoint_settings("work").unwrap_err();
         let AwzarsError::Config(message) = &error else {
             panic!("expected a config error, got {error:?}");
         };
@@ -408,10 +415,10 @@ mod tests {
         assert!(message.contains("sts_endpoint"), "{message}");
 
         profile.sts_endpoint = Some("https://sts.eu-west-1.amazonaws.com".into());
-        assert!(profile.saml_endpoint_settings("work").is_ok());
+        assert!(profile.sts_endpoint_settings("work").is_ok());
         profile.region = None;
         assert!(matches!(
-            profile.saml_endpoint_settings("work"),
+            profile.sts_endpoint_settings("work"),
             Err(AwzarsError::Config(_))
         ));
     }

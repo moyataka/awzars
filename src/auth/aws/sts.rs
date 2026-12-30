@@ -166,19 +166,55 @@ fn build_region_provider(profile_region: Option<String>) -> RegionProviderChain 
         .or_else(Region::new("us-east-1"))
 }
 
-/// Endpoint choice for `AssumeRoleWithSAML`, read only from the awzars
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegionalEndpoint {
+    url: String,
+    signing_region: Region,
+}
+
+pub use StsEndpointSettings as SamlEndpointSettings;
+
+/// Endpoint choice for both STS exchanges, read only from the awzars
 /// profile (`sts_endpoint`, `sts_use_fips`, `sts_use_dual_stack`). The
 /// default is the SDK's regional endpoint. Built only by
-/// [`SamlEndpointSettings::new`], which checks the stored values.
+/// [`StsEndpointSettings::new`], which checks the stored values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SamlEndpointSettings {
-    /// `https://<host>` of an AWS STS endpoint for the profile's region.
-    endpoint: Option<String>,
+pub struct StsEndpointSettings {
+    endpoint: Option<RegionalEndpoint>,
     use_fips: bool,
     use_dual_stack: bool,
 }
 
-impl SamlEndpointSettings {
+impl StsEndpointSettings {
+    pub(crate) fn check_read_only_partition(&self) -> Result<()> {
+        // Read-only role ARNs and target regions are restricted to commercial AWS.
+        if let Some(endpoint) = &self.endpoint {
+            super::read_only::RegionName::try_from(endpoint.signing_region.as_ref().to_owned())
+                .map_err(|_| {
+                    AwzarsError::Config(
+                        "sts_endpoint must be in the aws partition for read-only targets".into(),
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn client_configuration(
+        &self,
+        default_region: Region,
+    ) -> aws_sdk_sts::config::Builder {
+        let config = aws_sdk_sts::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .use_fips(self.use_fips)
+            .use_dual_stack(self.use_dual_stack);
+        match &self.endpoint {
+            Some(endpoint) => config
+                .region(endpoint.signing_region.clone())
+                .endpoint_url(&endpoint.url),
+            None => config.region(default_region),
+        }
+    }
+
     /// Check the profile's STS settings. `sts_endpoint` needs the profile's
     /// own `region` and must name an AWS STS host for that region over
     /// HTTPS. It cannot be combined with the FIPS or dual-stack switches,
@@ -208,7 +244,10 @@ impl SamlEndpointSettings {
             .filter(|region| !region.is_empty())
             .ok_or_else(|| "sts_endpoint requires the profile's region to be set".to_string())?;
         Ok(Self {
-            endpoint: Some(check_sts_endpoint(endpoint, region)?),
+            endpoint: Some(RegionalEndpoint {
+                url: check_sts_endpoint(endpoint, region)?,
+                signing_region: Region::new(region.to_owned()),
+            }),
             use_fips: false,
             use_dual_stack: false,
         })
@@ -351,21 +390,13 @@ fn is_vpce_label(label: &str, region: &str) -> bool {
 /// client needs no credentials.
 async fn saml_sts_client(
     profile_region: Option<String>,
-    settings: &SamlEndpointSettings,
+    settings: &StsEndpointSettings,
 ) -> aws_sdk_sts::Client {
     let region = build_region_provider(profile_region)
         .region()
         .await
         .unwrap_or_else(|| Region::new("us-east-1"));
-    let mut config = aws_sdk_sts::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .region(region)
-        .use_fips(settings.use_fips)
-        .use_dual_stack(settings.use_dual_stack);
-    if let Some(endpoint) = &settings.endpoint {
-        config = config.endpoint_url(endpoint);
-    }
-    aws_sdk_sts::Client::from_conf(config.build())
+    aws_sdk_sts::Client::from_conf(settings.client_configuration(region).build())
 }
 
 /// Exchange a SAML assertion for AWS credentials
@@ -375,7 +406,7 @@ pub async fn exchange_saml_for_credentials(
     principal_arn: &str,
     session_duration: i32,
     profile_region: Option<String>,
-    endpoint_settings: &SamlEndpointSettings,
+    endpoint_settings: &StsEndpointSettings,
     session_policy: Option<&SessionPolicy>,
 ) -> Result<CredentialProcessOutput> {
     let sts_client = saml_sts_client(profile_region, endpoint_settings).await;
@@ -549,7 +580,7 @@ mod tests {
         );
     }
 
-    async fn saml_request_uri(region: &str, settings: &super::SamlEndpointSettings) -> String {
+    async fn saml_request_uri(region: &str, settings: &super::StsEndpointSettings) -> String {
         let request = crate::auth::aws::test_support::capture_sts_request(
             super::exchange_saml_for_credentials(
                 "test-saml-assertion",
@@ -637,7 +668,7 @@ mod tests {
             saml_request_uri("eu-west-1", &Default::default()).await,
             "https://sts.eu-west-1.amazonaws.com/"
         );
-        let settings = super::SamlEndpointSettings::new(
+        let settings = super::StsEndpointSettings::new(
             Some("eu-west-1"),
             Some(&format!("https://{VPC_ENDPOINT}")),
             None,
@@ -659,7 +690,7 @@ mod tests {
             format!("https://{VPC_ENDPOINT}:443"),
         ] {
             let settings =
-                super::SamlEndpointSettings::new(Some("eu-west-1"), Some(&endpoint), None, None)
+                super::StsEndpointSettings::new(Some("eu-west-1"), Some(&endpoint), None, None)
                     .unwrap();
             assert_eq!(
                 saml_request_uri("eu-west-1", &settings).await,
@@ -693,8 +724,7 @@ mod tests {
             ),
         ] {
             let settings =
-                super::SamlEndpointSettings::new(Some("us-east-1"), None, fips, dual_stack)
-                    .unwrap();
+                super::StsEndpointSettings::new(Some("us-east-1"), None, fips, dual_stack).unwrap();
             assert_eq!(
                 saml_request_uri("us-east-1", &settings).await,
                 expected,
@@ -704,10 +734,10 @@ mod tests {
     }
 
     mod endpoint_settings {
-        use super::super::SamlEndpointSettings;
+        use super::super::StsEndpointSettings;
 
-        fn check(region: Option<&str>, endpoint: &str) -> Result<SamlEndpointSettings, String> {
-            SamlEndpointSettings::new(region, Some(endpoint), None, None)
+        fn check(region: Option<&str>, endpoint: &str) -> Result<StsEndpointSettings, String> {
+            StsEndpointSettings::new(region, Some(endpoint), None, None)
         }
 
         #[test]
@@ -740,7 +770,10 @@ mod tests {
             ] {
                 let settings = check(Some(region), &format!("https://{host}"))
                     .unwrap_or_else(|e| panic!("{host}: {e}"));
-                assert_eq!(settings.endpoint, Some(format!("https://{host}")));
+                assert_eq!(
+                    settings.endpoint.as_ref().unwrap().url,
+                    format!("https://{host}")
+                );
                 // Case and a trailing slash are normalized.
                 let upper = format!("HTTPS://{}/", host.to_uppercase());
                 assert_eq!(check(Some(region), &upper).unwrap(), settings, "{upper}");
@@ -902,13 +935,12 @@ mod tests {
                 (None, Some(true)),
                 (Some(true), Some(true)),
             ] {
-                let error =
-                    SamlEndpointSettings::new(Some("us-east-1"), endpoint, fips, dual_stack)
-                        .unwrap_err();
+                let error = StsEndpointSettings::new(Some("us-east-1"), endpoint, fips, dual_stack)
+                    .unwrap_err();
                 assert!(error.contains("sts_use_fips"), "{error}");
                 assert!(error.contains("sts_use_dual_stack"), "{error}");
             }
-            assert!(SamlEndpointSettings::new(
+            assert!(StsEndpointSettings::new(
                 Some("us-east-1"),
                 endpoint,
                 Some(false),
@@ -919,12 +951,12 @@ mod tests {
 
         #[test]
         fn switches_need_no_region_or_endpoint() {
-            let settings = SamlEndpointSettings::new(None, None, Some(true), Some(true)).unwrap();
+            let settings = StsEndpointSettings::new(None, None, Some(true), Some(true)).unwrap();
             assert!(settings.use_fips && settings.use_dual_stack);
             assert!(settings.endpoint.is_none());
             assert_eq!(
-                SamlEndpointSettings::new(None, None, None, None).unwrap(),
-                SamlEndpointSettings::default()
+                StsEndpointSettings::new(None, None, None, None).unwrap(),
+                StsEndpointSettings::default()
             );
         }
     }

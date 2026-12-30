@@ -40,6 +40,38 @@ pub struct AuthorizedReadOnlyRequest {
     target: TargetName,
     scope: ReadOnlyScope,
     policy: ApprovedSessionPolicy,
+    pub(crate) sts_endpoint: crate::auth::aws::sts::StsEndpointSettings,
+}
+
+impl super::Profile {
+    pub(crate) fn authorize_read_only(
+        &self,
+        profile_name: &str,
+        target: &TargetName,
+        capability: ReadOnlyCapability,
+        operation: Option<&crate::auth::aws::read_only::ApprovedAwsOperation>,
+    ) -> Result<AuthorizedReadOnlyRequest> {
+        let access = self.read_only.as_ref().ok_or_else(|| {
+            AwzarsError::Config(
+                "No approved read-only targets are configured for this profile".into(),
+            )
+        })?;
+        let mut request = match (capability, operation) {
+            (ReadOnlyCapability::AwsRead, Some(operation)) => {
+                access.authorize_operation(target, operation)?
+            }
+            (ReadOnlyCapability::AwsRead, None) | (_, Some(_)) => {
+                return Err(AwzarsError::Config(
+                    "Only aws-read accepts and requires --aws-operation".into(),
+                ))
+            }
+            (_, None) => access.authorize(target, capability)?,
+        };
+        let settings = self.sts_endpoint_settings(profile_name)?;
+        settings.check_read_only_partition()?;
+        request.sts_endpoint = settings;
+        Ok(request)
+    }
 }
 
 impl ReadOnlyAccess {
@@ -95,6 +127,7 @@ impl ReadOnlyAccess {
             target: target.clone(),
             scope,
             policy,
+            sts_endpoint: Default::default(),
         })
     }
 
@@ -117,6 +150,7 @@ impl ReadOnlyAccess {
             target: target.clone(),
             scope,
             policy,
+            sts_endpoint: Default::default(),
         })
     }
 }

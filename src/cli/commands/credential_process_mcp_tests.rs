@@ -372,5 +372,23 @@ async fn client_reads_use_only_the_stored_source_session() {
     let (result, issued) = issue().await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(issued.as_deref(), Some("STORED-SOURCE"));
+    // Endpoint changes leave the enrolled target and grant intact.
+    profile.region = Some("eu-west-1".into());
+    profile.sts_endpoint = Some("https://sts.eu-west-1.amazonaws.com".into());
+    let request = profile
+        .authenticate_mcp(
+            &name,
+            &client,
+            &target,
+            ReadOnlyCapability::S3ListBuckets,
+            &secret,
+        )
+        .unwrap();
+    let sent = crate::auth::aws::test_support::capture_sts_request(issue_mcp_credentials(
+        &request, &client,
+    ))
+    .await;
+    assert_eq!(sent.uri, "https://sts.eu-west-1.amazonaws.com/");
+    assert_eq!(sent.signing_region.as_deref(), Some("eu-west-1"));
     cache.clear().unwrap();
 }

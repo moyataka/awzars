@@ -36,20 +36,8 @@ pub async fn execute(args: &Args) -> Result<()> {
             super::credential_process::issue_mcp_credentials(&request, client).await?;
         return deliver_mcp_credentials(&request, &credentials, std::io::stdout().lock());
     }
-    let access = profile.read_only.as_ref().ok_or_else(|| {
-        AwzarsError::Config("No approved read-only targets are configured for this profile".into())
-    })?;
-    let request = match (*capability, aws_operation.as_ref()) {
-        (crate::auth::aws::read_only::ReadOnlyCapability::AwsRead, Some(operation)) => {
-            access.authorize_operation(target, operation)?
-        }
-        (crate::auth::aws::read_only::ReadOnlyCapability::AwsRead, None) | (_, Some(_)) => {
-            return Err(AwzarsError::Config(
-                "Only aws-read accepts and requires --aws-operation".into(),
-            ))
-        }
-        (_, None) => access.authorize(target, *capability)?,
-    };
+    let request =
+        profile.authorize_read_only(&args.profile, target, *capability, aws_operation.as_ref())?;
     // Checked before authentication so a refused call opens no browser.
     refuse_terminal_secrets(std::io::stdout().is_terminal(), *show_secrets)?;
 

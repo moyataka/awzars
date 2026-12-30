@@ -128,9 +128,9 @@ and is dropped on the next save.
 | `azure` | table | required | `configure`, TUI | Azure sign-in settings; see [below](#azure-table). |
 | `role_arn` | string | unset | `configure`, TUI, `login` | The role to request. `login` uses it unless `--role-arn` is given. `credential-process` requires it. |
 | `region` | string | unset | TUI | Region for the STS call. If unset, the AWS SDK's own region sources are tried, then `us-east-1`. |
-| `sts_endpoint` | string | unset | hand edit | STS endpoint for the SAML exchange, such as an interface VPC endpoint name. Requires `region`. See [STS endpoint](#sts-endpoint). |
-| `sts_use_fips` | bool | unset (`false`) | hand edit | Send the SAML exchange to the FIPS STS endpoint. `true` cannot be combined with `sts_endpoint`. |
-| `sts_use_dual_stack` | bool | unset (`false`) | hand edit | Send the SAML exchange to the dual-stack (IPv4 and IPv6) STS endpoint. `true` cannot be combined with `sts_endpoint`. |
+| `sts_endpoint` | string | unset | hand edit | STS endpoint for sign-in and read-only sessions, such as an interface VPC endpoint name. Requires `region`. See [STS endpoint](#sts-endpoint). |
+| `sts_use_fips` | bool | unset (`false`) | hand edit | Use the FIPS STS endpoint. `true` cannot be combined with `sts_endpoint`. |
+| `sts_use_dual_stack` | bool | unset (`false`) | hand edit | Use the dual-stack (IPv4 and IPv6) STS endpoint. `true` cannot be combined with `sts_endpoint`. |
 | `remember_me` | bool | unset | `configure`, `login`, TUI | Keep the browser session between sign-ins. See [remember_me](#remember_me). |
 | `headless` | bool | unset (`true` for `credential-process`) | TUI | Used by `credential-process` only. `false` makes refreshes open a visible browser. |
 | `no_sandbox` | bool | unset (`false`) | TUI | Start Chrome with its sandbox disabled. Needed when running as root. `login --no-sandbox` and `credential-process --no-sandbox` also turn it on. |
@@ -222,9 +222,9 @@ agent.
 ### STS endpoint
 
 By default the SAML exchange (`AssumeRoleWithSAML`) goes to the regional STS
-endpoint, `https://sts.<region>.amazonaws.com`. awzars ignores endpoint, FIPS
-and dual-stack settings in the environment and the AWS config file for this
-call. Only the three `sts_*` keys of the awzars profile change it.
+endpoint, `https://sts.<region>.amazonaws.com`. Read-only sessions use
+the target's region for `AssumeRole` by default. Both calls ignore endpoint,
+FIPS and dual-stack settings in the environment and the AWS config file.
 
 If your network reaches STS through an interface VPC endpoint with private DNS,
 you need none of these keys: the standard regional hostname already resolves
@@ -262,7 +262,20 @@ stop with a configuration error if it breaks a rule:
 `sts_use_fips` and `sts_use_dual_stack` work without `sts_endpoint`: the AWS
 SDK then picks the FIPS or dual-stack name for the region. The TUI does not
 show these keys and keeps them when it saves the profile, and so does
-`configure`. Restricted read-only sessions do not use them.
+`configure`.
+
+For `read-only`, including `--client`, the switches follow the **target region**.
+An explicit `sts_endpoint` sends and signs every `AssumeRole` request in the
+**profile region**. Look there in CloudTrail for the issuance event. The target
+role's account must have STS enabled in that region.
+[Regional STS tokens](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_enable-regions.html)
+work across regions within the partition. Read-only targets support only
+the commercial `aws` partition, so an explicit China endpoint is rejected.
+
+For example, the endpoint above issues a session in `eu-west-1` even for
+the target below. Its policy still restricts regional reads to
+`ap-southeast-1`. Changing these profile settings keeps existing MCP grants
+valid because the target and its permissions stay the same.
 
 ## `read_only`
 
