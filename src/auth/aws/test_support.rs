@@ -62,3 +62,60 @@ pub async fn serve_once_after(
     });
     (endpoint, task)
 }
+
+pub(crate) struct StsRequest {
+    pub uri: String,
+    pub signing_region: Option<String>,
+}
+
+tokio::task_local! {
+    static CAPTURED: std::cell::RefCell<Option<StsRequest>>;
+}
+
+/// Exercise the real exchange, stopping after signing and before network I/O.
+pub(crate) async fn capture_sts_request<T>(
+    exchange: impl std::future::Future<Output = crate::Result<T>>,
+) -> StsRequest {
+    CAPTURED
+        .scope(Default::default(), async {
+            assert!(exchange.await.is_err());
+            CAPTURED.with(|slot| slot.take().expect("STS request was never built"))
+        })
+        .await
+}
+
+#[derive(Debug)]
+pub(crate) struct CaptureStsRequest;
+
+impl aws_sdk_sts::config::Intercept for CaptureStsRequest {
+    fn name(&self) -> &'static str {
+        "CaptureStsRequest"
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &aws_sdk_sts::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
+        _: &aws_sdk_sts::config::RuntimeComponents,
+        _: &mut aws_sdk_sts::config::ConfigBag,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let request = context.request();
+        if CAPTURED
+            .try_with(|slot| {
+                // SigV4 credential scope is access-key/date/region/service/aws4_request.
+                let signing_region = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|header| header.split('/').nth(2))
+                    .map(str::to_owned);
+                slot.replace(Some(StsRequest {
+                    uri: request.uri().to_string(),
+                    signing_region,
+                }));
+            })
+            .is_ok()
+        {
+            return Err("stopped before sending".into());
+        }
+        Ok(())
+    }
+}

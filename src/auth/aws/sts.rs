@@ -401,28 +401,30 @@ async fn exchange_with_client(
 ) -> Result<CredentialProcessOutput> {
     // Call AssumeRoleWithSAML
     // The saml_assertion should be base64-encoded
-    let response = sts_client
+    let request = sts_client
         .assume_role_with_saml()
         .role_arn(role_arn)
         .principal_arn(principal_arn)
         .saml_assertion(saml_assertion)
         .duration_seconds(session_duration)
-        .set_policy(session_policy.map(|policy| policy.as_str().to_owned()))
-        .send()
-        .await
-        .map_err(|e| {
-            // Only structured fields reach the debug log (see
-            // `describe_sdk_error`); the user-facing error message is limited
-            // by `sts_error_message`.
-            tracing::debug!(
-                "AssumeRoleWithSAML detailed error: {}",
-                describe_sdk_error(&e)
-            );
-            AwzarsError::AwsSts(format!(
-                "AssumeRoleWithSAML failed: {}",
-                sts_error_message(&e)
-            ))
-        })?;
+        .set_policy(session_policy.map(|policy| policy.as_str().to_owned()));
+    #[cfg(test)]
+    let request = request
+        .customize()
+        .interceptor(super::test_support::CaptureStsRequest);
+    let response = request.send().await.map_err(|e| {
+        // Only structured fields reach the debug log (see
+        // `describe_sdk_error`); the user-facing error message is limited
+        // by `sts_error_message`.
+        tracing::debug!(
+            "AssumeRoleWithSAML detailed error: {}",
+            describe_sdk_error(&e)
+        );
+        AwzarsError::AwsSts(format!(
+            "AssumeRoleWithSAML failed: {}",
+            sts_error_message(&e)
+        ))
+    })?;
 
     // Extract credentials
     let credentials = response
@@ -547,46 +549,21 @@ mod tests {
         );
     }
 
-    /// Stops a request just before it is sent and records its URI.
-    #[derive(Debug)]
-    struct StopBeforeSending(std::sync::Arc<std::sync::Mutex<Option<String>>>);
-
-    impl aws_sdk_sts::config::Intercept for StopBeforeSending {
-        fn name(&self) -> &'static str {
-            "StopBeforeSending"
-        }
-
-        fn read_before_transmit(
-            &self,
-            context: &aws_sdk_sts::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
-            _: &aws_sdk_sts::config::RuntimeComponents,
-            _: &mut aws_sdk_sts::config::ConfigBag,
-        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            *self.0.lock().unwrap() = Some(context.request().uri().to_string());
-            Err("stopped before sending".into())
-        }
-    }
-
-    /// URI of the `AssumeRoleWithSAML` request the SAML client would send for
-    /// `region` and `settings`, stopped before it leaves the process.
-    async fn saml_request_uri(
-        region: &str,
-        settings: &super::SamlEndpointSettings,
-    ) -> Option<String> {
-        let uri = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let client = super::saml_sts_client(Some(region.into()), settings).await;
-        let result = client
-            .assume_role_with_saml()
-            .role_arn("arn:aws:iam::123456789012:role/Test")
-            .principal_arn("arn:aws:iam::123456789012:saml-provider/Test")
-            .saml_assertion("test-saml-assertion")
-            .customize()
-            .interceptor(StopBeforeSending(uri.clone()))
-            .send()
-            .await;
-        assert!(result.is_err());
-        let uri = uri.lock().unwrap().clone();
-        uri
+    async fn saml_request_uri(region: &str, settings: &super::SamlEndpointSettings) -> String {
+        let request = crate::auth::aws::test_support::capture_sts_request(
+            super::exchange_saml_for_credentials(
+                "test-saml-assertion",
+                "arn:aws:iam::123456789012:role/Test",
+                "arn:aws:iam::123456789012:saml-provider/Test",
+                900,
+                Some(region.into()),
+                settings,
+                None,
+            ),
+        )
+        .await;
+        assert!(request.signing_region.is_none());
+        request.uri
     }
 
     const VPC_ENDPOINT: &str = "vpce-099deb00b40f00e22-lj2wisx3.sts.eu-west-1.vpce.amazonaws.com";
@@ -657,10 +634,8 @@ mod tests {
             return;
         }
         assert_eq!(
-            saml_request_uri("eu-west-1", &Default::default())
-                .await
-                .as_deref(),
-            Some("https://sts.eu-west-1.amazonaws.com/")
+            saml_request_uri("eu-west-1", &Default::default()).await,
+            "https://sts.eu-west-1.amazonaws.com/"
         );
         let settings = super::SamlEndpointSettings::new(
             Some("eu-west-1"),
@@ -671,7 +646,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             saml_request_uri("eu-west-1", &settings).await,
-            Some(format!("https://{VPC_ENDPOINT}/"))
+            format!("https://{VPC_ENDPOINT}/")
         );
     }
 
@@ -688,7 +663,7 @@ mod tests {
                     .unwrap();
             assert_eq!(
                 saml_request_uri("eu-west-1", &settings).await,
-                Some(format!("https://{VPC_ENDPOINT}/")),
+                format!("https://{VPC_ENDPOINT}/"),
                 "{endpoint}"
             );
         }
@@ -721,8 +696,8 @@ mod tests {
                 super::SamlEndpointSettings::new(Some("us-east-1"), None, fips, dual_stack)
                     .unwrap();
             assert_eq!(
-                saml_request_uri("us-east-1", &settings).await.as_deref(),
-                Some(expected),
+                saml_request_uri("us-east-1", &settings).await,
+                expected,
                 "fips={fips:?} dual_stack={dual_stack:?}"
             );
         }
