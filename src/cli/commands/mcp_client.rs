@@ -328,9 +328,19 @@ fn write_new_secret(path: &Path, secret: &McpSecret) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn private_secret_directory() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir().unwrap()
+    }
+
     #[test]
     fn secret_file_is_private_and_existing_paths_are_never_replaced() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_secret_directory();
         let path = directory.path().join("client.secret");
         let secret = McpSecret::generate().unwrap();
         write_new_secret(&path, &secret).unwrap();
@@ -487,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_secret_destination_needs_exactly_one_private_choice() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_secret_directory();
         let new_file = directory.path().join("client.secret");
         for (path, stdout) in [(None, false), (Some(new_file.as_path()), true)] {
             let error = destination_error(path, stdout);
@@ -613,7 +623,7 @@ mod tests {
         let config_file = crate::config::config_file().unwrap();
         let before = std::fs::read(&config_file).unwrap();
 
-        let secrets = tempfile::tempdir().unwrap();
+        let secrets = private_secret_directory();
         let secret_file = secrets.path().join("client.secret");
         let secret_file = secret_file.to_str().unwrap();
         let run = |command: &[&str]| {
