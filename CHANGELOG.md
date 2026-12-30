@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `read-only --client` no longer starts a sign-in when the stored source credentials have expired; run `awzars login` in a terminal first.
 
 ### Security
-- `-vv`, `-vvv` and `RUST_LOG` no longer print browser session cookies, the SAML response or STS credentials from dependency logs (#193).
+- `-vv`, `-vvv` and `RUST_LOG` cap all dependency logs at `info` to keep browser session cookies, the SAML response and STS credentials out of verbose logs (#193, #209).
 - The SAML sign-in no longer uses AWS endpoint overrides from the environment (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_STS`) or the shared config file (`endpoint_url`, `[services]`), so the SAML assertion is only sent to AWS STS (#192). Upgrade note: the exchange also ignores the FIPS (`AWS_USE_FIPS_ENDPOINT`, `use_fips_endpoint`), dual-stack (`AWS_USE_DUALSTACK_ENDPOINT`, `use_dualstack_endpoint`) and retry (`AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`, `max_attempts`, `retry_mode`) settings in the environment and the shared config file, and uses the SDK defaults instead.
 - The `aws-read` catalog now also excludes any operation that needs the IAM action of an operation excluded for returning secrets, such as Compute Optimizer's Lambda recommendations through `lambda:ListFunctions`. It also excludes reads that return EC2 user data, CloudFormation templates, AppConfig configuration, build or task environment variables and Lambda layer code. Thirteen operations leave the catalog (#195).
 - `login` now turns off persistent AI consent when it saves a different role, as `configure` and the TUI do (#196).

@@ -195,7 +195,7 @@ fn install_panic_hook(private_output: bool) {
 ///
 /// `-vv` and `-vvv` raise only awzars itself; dependencies stay at `info`,
 /// because several of them print request and message payloads at `debug` and
-/// `trace` (see [`DEPENDENCY_LOG_CAP`]).
+/// `trace` (see [`log_subscriber`]).
 fn default_log_filter(verbose: u8) -> &'static str {
     match verbose {
         0 => "warn,chromiumoxide::handler=error",
@@ -205,15 +205,6 @@ fn default_log_filter(verbose: u8) -> &'static str {
     }
 }
 
-/// Upper bound applied on top of every log filter, including `RUST_LOG`.
-///
-/// These crates print payloads at `debug` or `trace`: chromiumoxide and
-/// tungstenite log every CDP frame (cookie values, the SAML response), and the
-/// AWS SDK runtime and SigV4 signer log whole HTTP requests and responses (the
-/// SAML assertion, STS credentials).
-const DEPENDENCY_LOG_CAP: &str =
-    "trace,chromiumoxide=info,tungstenite=info,aws_smithy_runtime=info,aws_sigv4=info";
-
 /// Log filter from `RUST_LOG` when it is set and valid, else from `-v`.
 fn user_log_filter(verbose: u8, rust_log: Option<&str>) -> EnvFilter {
     rust_log
@@ -221,14 +212,18 @@ fn user_log_filter(verbose: u8, rust_log: Option<&str>) -> EnvFilter {
         .unwrap_or_else(|| EnvFilter::new(default_log_filter(verbose)))
 }
 
-/// Stderr subscriber that logs only what both `filter` and
-/// [`DEPENDENCY_LOG_CAP`] enable.
+/// Dependency debug logs can contain cookies, assertions and credentials.
+/// Match module boundaries explicitly, since EnvFilter matches prefixes.
 fn log_subscriber(filter: EnvFilter) -> impl tracing::Subscriber + Send + Sync {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .finish()
-        .with(EnvFilter::new(DEPENDENCY_LOG_CAP))
+        .with(tracing_subscriber::filter::filter_fn(|metadata| {
+            *metadata.level() <= tracing::Level::INFO
+                || metadata.target() == "awzars"
+                || metadata.target().starts_with("awzars::")
+        }))
 }
 
 fn error_to_exit_code(e: &AwzarsError) -> u8 {
@@ -341,7 +336,9 @@ mod tests {
     /// credentials stay quiet at `-vv`/`-vvv` and under a verbose `RUST_LOG`.
     #[test]
     fn verbose_logging_never_enables_dependency_payload_logs() {
-        let payload_logs: [fn() -> bool; 5] = [
+        let payload_logs: [fn() -> bool; 7] = [
+            || tracing::enabled!(target: "new_dependency::transport", Level::DEBUG),
+            || tracing::enabled!(target: "awzars_helper", Level::TRACE),
             || tracing::enabled!(target: "chromiumoxide::conn", Level::TRACE),
             || {
                 tracing::enabled!(
@@ -354,6 +351,7 @@ mod tests {
             || tracing::enabled!(target: "aws_sigv4::http_request::sign", Level::TRACE),
         ];
         let rust_logs = [
+            "new_dependency::transport=debug,awzars_helper=trace",
             "trace",
             "debug",
             "chromiumoxide=trace,tungstenite=trace,aws_smithy_runtime=trace,aws_sigv4=trace",
@@ -374,6 +372,10 @@ mod tests {
             }
         }
         // awzars's own logs and the CDP warnings keep their verbosity.
+        assert!(enabled_in_subscriber(
+            user_log_filter(0, Some("trace")),
+            || { tracing::enabled!(target: "new_dependency::transport", Level::INFO) }
+        ));
         assert!(enabled_in_subscriber(user_log_filter(3, None), || {
             tracing::enabled!(target: "awzars::browser::chromium", Level::TRACE)
         }));
