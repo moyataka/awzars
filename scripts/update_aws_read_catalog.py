@@ -79,8 +79,6 @@ EXCLUDED_OPERATIONS = {
     "autoscaling/DescribeLaunchConfigurations": "autoscaling:DescribeLaunchConfigurations",  # EC2 user data.
     "batch/DescribeJobDefinitions": "batch:DescribeJobDefinitions",
     "batch/DescribeJobs": "batch:DescribeJobs",  # Container environment variables.
-    "chime/GetAttendee": "chime:GetAttendee",
-    "chime/ListAttendees": "chime:ListAttendees",
     "chime-sdk-meetings/GetAttendee": "chime:GetAttendee",
     "chime-sdk-meetings/ListAttendees": "chime:ListAttendees",
     "cloudformation/GetTemplate": "cloudformation:GetTemplate",  # Template bodies can hold secrets.
@@ -102,7 +100,6 @@ EXCLUDED_OPERATIONS = {
     "ec2/GetVpnConnectionDeviceSampleConfiguration": "ec2:GetVpnConnectionDeviceSampleConfiguration",
     "ecs/DescribeTaskDefinition": "ecs:DescribeTaskDefinition",
     "ecs/DescribeTasks": "ecs:DescribeTasks",  # Container override environment variables.
-    "elasticbeanstalk/DescribeConfigurationSettings": "elasticbeanstalk:DescribeConfigurationSettings",
     "emr-serverless/GetDashboardForJobRun": "emr-serverless:GetDashboardForJobRun",
     "emr/ListBootstrapActions": "elasticmapreduce:ListBootstrapActions",  # Bootstrap script arguments.
     "gamelift/GetComputeAccess": "gamelift:GetComputeAccess",
@@ -130,7 +127,12 @@ EXCLUDED_OPERATIONS = {
     "ssm/GetParameterHistory": "ssm:GetParameterHistory",
     "ssm/ListCommandInvocations": "ssm:ListCommandInvocations",
 }
-SECRET_READ_ACTIONS = set(EXCLUDED_OPERATIONS.values())
+# AWS lists this operation without AuthorizedActions. Deny both names and
+# require review if AWS publishes a mapping or drops the operation.
+UNMAPPED_SECRET_READS = {
+    "elasticbeanstalk/DescribeConfigurationSettings": "elasticbeanstalk:DescribeConfigurationSettings",
+}
+SECRET_READ_ACTIONS = set(EXCLUDED_OPERATIONS.values()) | set(UNMAPPED_SECRET_READS.values())
 # Optional permissions that AWS lists for an operation but that unlock more
 # than the plain read. They are never granted.
 DROPPED_ACTIONS = {
@@ -175,7 +177,7 @@ def exclusion(action, document):
 
 def operation_exclusion(identifier, permissions):
     name = identifier.split("/", 1)[1]
-    if identifier in EXCLUDED_OPERATIONS or SENSITIVE.search(name) or any(
+    if identifier in EXCLUDED_OPERATIONS or identifier in UNMAPPED_SECRET_READS or SENSITIVE.search(name) or any(
         action in EXCLUDED_ACTIONS or action in SECRET_READ_ACTIONS or SENSITIVE.search(action)
         for action in permissions
     ):
@@ -190,6 +192,7 @@ def operation_exclusion(identifier, permissions):
 
 
 def build_catalog(references, retrieved):
+    missing_exclusions = set(EXCLUDED_OPERATIONS) | set(UNMAPPED_SECRET_READS)
     actions = {
         service + ":" + action["Name"]: action
         for service, document in references.items()
@@ -214,6 +217,15 @@ def build_catalog(references, retrieved):
                 sdk_service = sdk["Name"]
                 method = sdk["Method"].replace("_", "-")
                 identifier = sdk_service + "/" + name
+                if identifier in EXCLUDED_OPERATIONS:
+                    expected = EXCLUDED_OPERATIONS[identifier]
+                    if expected not in required:
+                        raise ValueError(
+                            f"{identifier}: expected {expected} in AuthorizedActions, got {required}"
+                        )
+                if identifier in UNMAPPED_SECRET_READS and required:
+                    raise ValueError(f"{identifier}: review newly published AuthorizedActions {required}")
+                missing_exclusions.discard(identifier)
                 operation_reason = reason or operation_exclusion(identifier, required)
                 if not (re.fullmatch(r"[a-z][a-z0-9-]{0,63}", sdk_service)
                         and re.fullmatch(r"[A-Z][A-Za-z0-9]{0,127}", name)
@@ -240,6 +252,9 @@ def build_catalog(references, retrieved):
                 if identifier in operations and operations[identifier] != entry:
                     raise ValueError("Conflicting API-to-permission mappings: " + identifier)
                 operations[identifier] = entry
+    if missing_exclusions:
+        raise ValueError("Excluded operations missing from AWS reference: "
+                         + ", ".join(sorted(missing_exclusions)))
     return refilter({
         "version": 1,
         "source": SOURCE + "service-list.json",

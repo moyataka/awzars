@@ -65,10 +65,14 @@ export, temporary credential retrieval and secret values. Reads whose responses
 are known to carry credentials, keys, plaintext configuration (for example Lambda,
 ECS, Batch, CodeBuild or SageMaker environment variables, EC2 user data, EMR
 bootstrap arguments, CloudFormation templates or AppConfig data) or raw data are
-excluded. Each of these reads is
-listed with the IAM action that grants it, and any other operation that needs
-the same action is excluded as well, because its session policy would also
-allow the secret-returning API. For example, Compute Optimizer's
+excluded. The generator lists each of these reads with its IAM action. A fresh
+download fails validation if an operation is missing or no longer maps to
+that action. AWS lists `elasticbeanstalk/DescribeConfigurationSettings`
+without a mapping. Both the operation and its known action stay excluded,
+and a new mapping requires review.
+Other operations that require the same action are excluded
+because their session policies would also allow the secret-returning API.
+For example, Compute Optimizer's
 `GetLambdaFunctionRecommendations` is excluded because it needs
 `lambda:ListFunctions`. Optional permissions that unlock more than the plain
 read, such as `logs:Unmask`, are never granted. This may exclude harmless

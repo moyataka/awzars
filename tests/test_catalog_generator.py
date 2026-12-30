@@ -1,6 +1,8 @@
 import importlib.util
 import pathlib
+import re
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("catalog", ROOT / "scripts/update_aws_read_catalog.py")
@@ -8,7 +10,43 @@ catalog = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(catalog)
 
 
+def rust_secret_read_actions(source):
+    block = re.search(r"const SECRET_READ_ACTIONS: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
+    if not block:
+        raise AssertionError("SECRET_READ_ACTIONS not found in catalog.rs")
+    return re.findall(r'"([^"]+)"', re.sub(r"//[^\n]*", "", block.group(1)))
+
+
 class CatalogTests(unittest.TestCase):
+    @patch.dict(catalog.EXCLUDED_OPERATIONS, {"sdk/GetData": "service:Read"}, clear=True)
+    @patch.dict(catalog.UNMAPPED_SECRET_READS, {}, clear=True)
+    def test_excluded_operations_must_match_downloaded_actions(self):
+        operation = {
+            "Name": "GetData",
+            "SDK": [{"Package": "Boto3", "Name": "sdk", "Method": "get_data"}],
+            "AuthorizedActions": [{"Service": "other", "Name": "List"}],
+        }
+        with self.assertRaisesRegex(ValueError, "sdk/GetData"):
+            catalog.build_catalog({}, "test")
+        references = {"service": {"Operations": [operation]}}
+        with self.assertRaisesRegex(ValueError, "sdk/GetData.*service:Read"):
+            catalog.build_catalog(references, "test")
+        operation["AuthorizedActions"].append({"Service": "service", "Name": "Read"})
+        self.assertIn("sdk/GetData", catalog.build_catalog(references, "test")["excluded"])
+
+    @patch.dict(catalog.EXCLUDED_OPERATIONS, {}, clear=True)
+    def test_unmapped_secret_read_requires_review_if_aws_adds_a_mapping(self):
+        identifier, action = next(iter(catalog.UNMAPPED_SECRET_READS.items()))
+        service, name = identifier.split("/")
+        operation = {"Name": name, "SDK": [{"Package": "Boto3", "Name": service, "Method": "get_data"}]}
+        references = {service: {"Operations": [operation]}}
+        self.assertIn(identifier, catalog.build_catalog(references, "test")["excluded"])
+        self.assertIsNotNone(catalog.operation_exclusion("other/GetData", [action]))
+        self.assertIsNotNone(catalog.operation_exclusion(identifier, ["other:GetData"]))
+        operation["AuthorizedActions"] = [{"Service": "other", "Name": "GetData"}]
+        with self.assertRaisesRegex(ValueError, identifier):
+            catalog.build_catalog(references, "test")
+
     def test_missing_and_mutating_classification_fails_closed(self):
         self.assertIsNotNone(catalog.exclusion("service:GetData", {}))
         safe = {"Annotations": {"Properties": {name: False for name in catalog.PROPERTIES}}}
@@ -76,13 +114,17 @@ class CatalogTests(unittest.TestCase):
             self.assertIsNotNone(catalog.operation_exclusion(operation, [action]), operation)
 
     def test_the_rust_secret_read_actions_match_the_generator(self):
-        import re
         source = (ROOT / "src/auth/aws/read_only/catalog.rs").read_text()
-        block = re.search(r"const SECRET_READ_ACTIONS: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
-        self.assertIsNotNone(block, "SECRET_READ_ACTIONS not found in catalog.rs")
-        actions = re.findall(r'"([^"]+)"', block.group(1))
+        actions = rust_secret_read_actions(source)
         self.assertEqual(len(actions), len(set(actions)), "duplicate entries in SECRET_READ_ACTIONS")
-        self.assertEqual(set(actions), set(catalog.EXCLUDED_OPERATIONS.values()))
+        self.assertEqual(set(actions), catalog.SECRET_READ_ACTIONS)
+
+    def test_commented_out_rust_actions_do_not_count(self):
+        source = '''const SECRET_READ_ACTIONS: &[&str] = &[
+            // "batch:DescribeJobs",
+            "lambda:GetFunction", // "lambda:ListFunctions"
+        ];'''
+        self.assertEqual(rust_secret_read_actions(source), ["lambda:GetFunction"])
 
     def test_encoding_is_valid_json_with_one_entry_per_line(self):
         import json
