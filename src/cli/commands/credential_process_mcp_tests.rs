@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::aws::read_only::{ReadOnlyCapability, TargetName};
+use crate::auth::aws::test_support::future_expiration;
 use crate::config::McpClientGrant;
 use clap::Parser;
 
@@ -76,7 +77,7 @@ async fn authenticated_reads_do_not_open_the_normal_gate_or_return_source_creden
     // A fresh cached source without a session token must reach the restricted
     // issuer's validation, never a real STS call or credential output.
     let source = CredentialProcessOutput::new("SOURCE-MARKER", "source-secret")
-        .with_expiration("2030-01-01T00:00:00Z");
+        .with_expiration(future_expiration());
     let cache = crate::storage::cache::CacheHandle::new("work").unwrap();
     cache.store(&source, &identity).unwrap();
     let request = profile
@@ -366,7 +367,7 @@ async fn client_reads_use_only_the_stored_source_session() {
     cache.clear().unwrap();
     let valid = CredentialProcessOutput::new("STORED-SOURCE", "source-secret")
         .with_session_token("source-token")
-        .with_expiration("2030-01-01T00:00:00Z");
+        .with_expiration(future_expiration());
     keyring.store_credentials(&valid, &identity).unwrap();
     let (result, issued) = issue().await;
     assert!(result.is_ok(), "{result:?}");

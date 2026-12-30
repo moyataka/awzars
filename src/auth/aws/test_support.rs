@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub(crate) fn future_expiration() -> String {
+    (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).to_string()
+}
+
 pub struct Request {
     pub headers: String,
     pub parameters: HashMap<String, String>,

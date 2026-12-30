@@ -6,4 +6,4 @@ pub mod read_only;
 pub mod session_policy;
 pub mod sts;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;

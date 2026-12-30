@@ -1,6 +1,6 @@
 use super::*;
 use crate::auth::aws::read_only::ReadOnlyCapability;
-use crate::auth::aws::test_support::{serve_once, Request};
+use crate::auth::aws::test_support::{future_expiration, serve_once, Request};
 use crate::config::ReadOnlyAccess;
 
 pub(crate) async fn issue_mock(
@@ -8,8 +8,12 @@ pub(crate) async fn issue_mock(
     source: CredentialProcessOutput,
     before_response: impl FnOnce() + Send + 'static,
 ) -> Result<ReadOnlyCredentials> {
-    let (endpoint, server) =
-        crate::auth::aws::test_support::serve_once_after(SUCCESS, "200 OK", before_response).await;
+    let (endpoint, server) = crate::auth::aws::test_support::serve_once_after(
+        &success(&future_expiration()),
+        "200 OK",
+        before_response,
+    )
+    .await;
     let config = client_configuration(request, &source)?
         .endpoint_url(endpoint)
         .retry_config(aws_sdk_sts::config::retry::RetryConfig::disabled())
@@ -35,15 +39,19 @@ pub(crate) async fn issue_mock(
     result
 }
 
-const SUCCESS: &str = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+fn success(expiration: &str) -> String {
+    format!(
+        r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
   <AssumeRoleResult><Credentials>
     <AccessKeyId>FINAL-RESTRICTED-KEY</AccessKeyId>
     <SecretAccessKey>final-secret</SecretAccessKey>
     <SessionToken>final-token</SessionToken>
-    <Expiration>2030-01-01T00:00:00Z</Expiration>
+    <Expiration>{expiration}</Expiration>
   </Credentials></AssumeRoleResult>
   <ResponseMetadata><RequestId>test-request</RequestId></ResponseMetadata>
-</AssumeRoleResponse>"#;
+</AssumeRoleResponse>"#
+    )
+}
 
 fn authorized_request() -> AuthorizedReadOnlyRequest {
     toml::from_str::<ReadOnlyAccess>(
@@ -65,7 +73,7 @@ fn authorized_request() -> AuthorizedReadOnlyRequest {
 fn source_credentials() -> CredentialProcessOutput {
     CredentialProcessOutput::new("SOURCE-KEY", "source-secret")
         .with_session_token("source-token")
-        .with_expiration("2030-01-01T00:00:00Z")
+        .with_expiration(future_expiration())
 }
 
 async fn exchange(body: &str, status: &str) -> (Result<ReadOnlyCredentials>, Request) {
@@ -91,7 +99,7 @@ async fn exchange(body: &str, status: &str) -> (Result<ReadOnlyCredentials>, Req
 
 #[tokio::test]
 async fn final_role_receives_mandatory_policy_and_only_final_credentials_are_returned() {
-    let (result, request) = exchange(SUCCESS, "200 OK").await;
+    let (result, request) = exchange(&success(&future_expiration()), "200 OK").await;
     let credentials = result.expect("restricted session");
     let json = credentials.0.to_json().unwrap();
     assert!(json.contains("FINAL-RESTRICTED-KEY"));
@@ -150,10 +158,13 @@ async fn rejected_or_invalid_responses_never_return_credentials_or_private_error
     let responses = [
         (denied.to_owned(), "403 Forbidden"),
         ("PRIVATE-MARKER".into(), "200 OK"),
-        (SUCCESS.replace("final-token", ""), "200 OK"),
-        (SUCCESS.replace("2030-01-01", "2020-01-01"), "200 OK"),
         (
-            SUCCESS
+            success(&future_expiration()).replace("final-token", ""),
+            "200 OK",
+        ),
+        (success("2020-01-01T00:00:00Z"), "200 OK"),
+        (
+            success(&future_expiration())
                 .replace("<Credentials>", "<Other>")
                 .replace("</Credentials>", "</Other>"),
             "200 OK",

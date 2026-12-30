@@ -1,19 +1,25 @@
 use super::*;
-use crate::auth::aws::test_support::serve_once;
+use crate::auth::aws::test_support::{future_expiration, serve_once};
 
 const POLICY: &str =
     include_str!("../../../../examples/session-policies/ec2-describe-instances.json");
-const SUCCESS: &str = r#"<AssumeRoleWithSAMLResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+fn success() -> String {
+    let expiration = future_expiration();
+    format!(
+        r#"<AssumeRoleWithSAMLResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
   <AssumeRoleWithSAMLResult>
     <Credentials>
       <AccessKeyId>TEST-RESTRICTED-KEY</AccessKeyId>
       <SecretAccessKey>test-secret</SecretAccessKey>
       <SessionToken>test-token</SessionToken>
-      <Expiration>2030-01-01T00:00:00Z</Expiration>
+      <Expiration>{expiration}</Expiration>
     </Credentials>
   </AssumeRoleWithSAMLResult>
   <ResponseMetadata><RequestId>test-request</RequestId></ResponseMetadata>
-</AssumeRoleWithSAMLResponse>"#;
+</AssumeRoleWithSAMLResponse>"#
+    )
+}
+
 const REJECTED: &str = r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
   <Error><Type>Sender</Type><Code>MalformedPolicyDocument</Code>
     <Message>PRIVATE-POLICY-MARKER</Message></Error>
@@ -22,7 +28,7 @@ const REJECTED: &str = r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/20
 
 async fn exchange_against_mock(
     policy: Option<&SessionPolicy>,
-    response_body: &'static str,
+    response_body: &str,
     status: &str,
 ) -> (
     Result<CredentialProcessOutput>,
@@ -60,7 +66,7 @@ async fn exchange_against_mock(
 async fn saml_exchange_sends_policy_and_preserves_ordinary_requests() {
     let policy = SessionPolicy::parse(POLICY.into()).unwrap();
     for requested_policy in [None, Some(&policy)] {
-        let (result, request) = exchange_against_mock(requested_policy, SUCCESS, "200 OK").await;
+        let (result, request) = exchange_against_mock(requested_policy, &success(), "200 OK").await;
         let credentials = result.unwrap();
         assert_eq!(credentials.access_key_id, "TEST-RESTRICTED-KEY");
         assert_eq!(credentials.session_token.as_deref(), Some("test-token"));
