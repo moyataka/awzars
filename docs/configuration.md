@@ -129,8 +129,8 @@ and is dropped on the next save.
 | `role_arn` | string | unset | `configure`, TUI, `login` | The role to request. `login` uses it unless `--role-arn` is given. `credential-process` requires it. |
 | `region` | string | unset | TUI | Region for the STS call. If unset, the AWS SDK's own region sources are tried, then `us-east-1`. |
 | `sts_endpoint` | string | unset | hand edit | STS endpoint for the SAML exchange, such as an interface VPC endpoint name. Requires `region`. See [STS endpoint](#sts-endpoint). |
-| `sts_use_fips` | bool | unset (`false`) | hand edit | Send the SAML exchange to the FIPS STS endpoint. Cannot be combined with `sts_endpoint`. |
-| `sts_use_dual_stack` | bool | unset (`false`) | hand edit | Send the SAML exchange to the dual-stack (IPv4 and IPv6) STS endpoint. Cannot be combined with `sts_endpoint`. |
+| `sts_use_fips` | bool | unset (`false`) | hand edit | Send the SAML exchange to the FIPS STS endpoint. `true` cannot be combined with `sts_endpoint`. |
+| `sts_use_dual_stack` | bool | unset (`false`) | hand edit | Send the SAML exchange to the dual-stack (IPv4 and IPv6) STS endpoint. `true` cannot be combined with `sts_endpoint`. |
 | `remember_me` | bool | unset | `configure`, `login`, TUI | Keep the browser session between sign-ins. See [remember_me](#remember_me). |
 | `headless` | bool | unset (`true` for `credential-process`) | TUI | Used by `credential-process` only. `false` makes refreshes open a visible browser. |
 | `no_sandbox` | bool | unset (`false`) | TUI | Start Chrome with its sandbox disabled. Needed when running as root. `login --no-sandbox` and `credential-process --no-sandbox` also turn it on. |
@@ -242,8 +242,8 @@ sts_endpoint = "https://vpce-0123456789abcdef0-abcd1234.sts.eu-west-1.vpce.amazo
 `login` and `credential-process` check the value before any browser starts and
 stop with a configuration error if it breaks a rule:
 
-- It must start with `https://` and have no user name, password, path, query
-  or fragment. A port other than 443 is rejected.
+- It must be an HTTPS URL with no user name, password, path, query or
+  fragment. A port other than 443 is rejected.
 - `region` must be set in the profile. Without it awzars cannot tell which
   hosts are valid.
 - The host must be an STS endpoint for that region: `sts.<region>.amazonaws.com`,

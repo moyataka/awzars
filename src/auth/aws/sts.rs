@@ -863,7 +863,7 @@ mod tests {
         }
 
         #[test]
-        fn rejects_wrong_partition_and_unsupported_regions() {
+        fn rejects_hosts_of_another_partition() {
             for (region, host) in [
                 ("cn-north-1", "sts.cn-north-1.amazonaws.com"),
                 ("cn-north-1", "sts.cn-north-1.api.aws"),
@@ -871,15 +871,41 @@ mod tests {
                     "cn-north-1",
                     "vpce-099deb00b40f00e22-lj2wisx3.sts.cn-north-1.vpce.amazonaws.com",
                 ),
+            ] {
+                let error = check(Some(region), &format!("https://{host}")).unwrap_err();
+                assert!(
+                    error.contains("is not an AWS STS endpoint for region cn-north-1"),
+                    "{host}: {error}"
+                );
+            }
+        }
+
+        /// Each region is rejected for its name alone: the host is the one
+        /// the SDK would build for it.
+        #[test]
+        fn rejects_unsupported_or_malformed_regions() {
+            for (region, host) in [
                 ("us-gov-west-1", "sts.us-gov-west-1.amazonaws.com"),
                 ("us-iso-east-1", "sts.us-iso-east-1.c2s.ic.gov"),
                 ("eusc-de-east-1", "sts.eusc-de-east-1.amazonaws.eu"),
                 ("aws-global", "sts.amazonaws.com"),
                 ("US-EAST-1", "sts.us-east-1.amazonaws.com"),
                 ("xx-east-1", "sts.xx-east-1.amazonaws.com"),
+                // Only the name is malformed.
+                ("us--1", "sts.us--1.amazonaws.com"),
+                ("us-ea_st-1", "sts.us-ea_st-1.amazonaws.com"),
+                ("us-East-1", "sts.us-East-1.amazonaws.com"),
+                // Only the number is malformed.
+                ("us-east-x", "sts.us-east-x.amazonaws.com"),
+                ("us-east-1a", "sts.us-east-1a.amazonaws.com"),
+                ("us-east-", "sts.us-east-.amazonaws.com"),
             ] {
-                let error = check(Some(region), &format!("https://{host}")).unwrap_err();
-                assert!(error.contains("sts_endpoint"), "{region} {host}: {error}");
+                let error = check(Some(region), &format!("https://{host}"))
+                    .expect_err(&format!("accepted {region} {host}"));
+                assert!(
+                    error.contains("sts_endpoint needs a region in the aws or aws-cn partition"),
+                    "{region} {host}: {error}"
+                );
             }
         }
 
