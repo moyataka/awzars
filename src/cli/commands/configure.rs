@@ -316,6 +316,9 @@ mod tests {
             lock_ttl_hours: Some(12),
             lock_ai_markers: Some(vec!["TEST_MARKER".into()]),
             mcp_readonly_accessible: true,
+            sts_endpoint: Some("https://sts.eu-west-1.amazonaws.com".into()),
+            sts_use_fips: Some(false),
+            sts_use_dual_stack: Some(true),
             read_only: Some(
                 toml::from_str(
                     r#"
@@ -368,6 +371,9 @@ mod tests {
         assert_eq!(updated.lock_ttl_hours, Some(12));
         assert_eq!(updated.read_only, existing.read_only);
         assert!(updated.mcp_readonly_accessible);
+        assert_eq!(updated.sts_endpoint, existing.sts_endpoint);
+        assert_eq!(updated.sts_use_fips, Some(false));
+        assert_eq!(updated.sts_use_dual_stack, Some(true));
         assert_eq!(
             updated.lock_ai_markers.as_deref(),
             Some(&["TEST_MARKER".to_string()][..])

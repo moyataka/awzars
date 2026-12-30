@@ -190,6 +190,7 @@ async fn refresh_credentials(
     tracing::info!("No reusable AWS credentials found; attempting automatic re-authentication");
     profile.validate_app_id_uri(profile_name)?;
     profile.validate_role_arn(profile_name)?;
+    let sts_endpoint = profile.saml_endpoint_settings(profile_name)?;
 
     let role_arn = profile.role_arn.clone().ok_or_else(|| {
         AwzarsError::Config(format!(
@@ -254,6 +255,7 @@ async fn refresh_credentials(
         app_id_uri: profile.azure.app_id_uri.clone(),
         role_arn: Some(role_arn),
         region: profile.region.clone(),
+        sts_endpoint,
         session_duration: profile.azure.session_duration,
         session_policy: None,
         headless,

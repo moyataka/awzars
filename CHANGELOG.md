@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Profile settings `sts_endpoint`, `sts_use_fips` and `sts_use_dual_stack` choose the STS endpoint for the SAML exchange, for example an interface VPC endpoint name when the regional hostname does not resolve privately. `sts_endpoint` must be an HTTPS AWS STS host for the profile's `region`; endpoint settings in the environment and the AWS config file are still ignored (#216).
+
 ### Changed
 - `read-only --client` no longer starts a sign-in when the stored source credentials have expired; run `awzars login` in a terminal first.
 

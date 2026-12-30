@@ -79,6 +79,8 @@ pub struct LoginParams {
     /// AWS region for the STS endpoint. Sourced from the awzars profile's
     /// `region`; `None` defers to the AWS default chain, then `us-east-1`.
     pub region: Option<String>,
+    /// STS endpoint settings for the SAML exchange, from the awzars profile.
+    pub sts_endpoint: crate::auth::aws::sts::SamlEndpointSettings,
     pub session_duration: i32,
     pub session_policy: Option<SessionPolicy>,
     pub headless: bool,
@@ -153,6 +155,7 @@ async fn exchange_for_credentials(
         &principal_arn,
         params.session_duration,
         params.region.clone(),
+        &params.sts_endpoint,
         params.session_policy.as_ref(),
     )
     .await?;
@@ -631,6 +634,7 @@ pub async fn execute(args: &Args) -> Result<()> {
     if login_args.role_arn.is_none() {
         profile.validate_role_arn(&args.profile)?;
     }
+    let sts_endpoint = profile.saml_endpoint_settings(&args.profile)?;
     let tenant_id = login_args
         .azure_tenant
         .as_ref()
@@ -675,6 +679,7 @@ pub async fn execute(args: &Args) -> Result<()> {
         app_id_uri: app_id_uri.clone(),
         role_arn,
         region: profile.region.clone(),
+        sts_endpoint,
         session_duration: login_args.resolved_session_duration(&profile.azure),
         session_policy,
         headless: login_args.headless,

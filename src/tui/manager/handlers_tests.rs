@@ -43,6 +43,9 @@ fn profile_saves_reject_collisions_and_preserve_existing_state() {
             )
             .unwrap(),
         ),
+        sts_endpoint: Some("https://sts.eu-west-1.amazonaws.com".into()),
+        sts_use_fips: Some(false),
+        sts_use_dual_stack: Some(false),
         ..profile.clone()
     };
     let mut config = Config {
@@ -114,6 +117,12 @@ fn profile_saves_reject_collisions_and_preserve_existing_state() {
         protected.read_only
     );
     assert!(Config::load().unwrap().profiles["prod"].mcp_readonly_accessible);
+    // The form does not show the STS settings; an edit keeps them (#216).
+    let reloaded = Config::load().unwrap();
+    let saved = &reloaded.profiles["prod"];
+    assert_eq!(saved.sts_endpoint, protected.sts_endpoint);
+    assert_eq!(saved.sts_use_fips, protected.sts_use_fips);
+    assert_eq!(saved.sts_use_dual_stack, protected.sts_use_dual_stack);
 
     for editing in [false, true] {
         let mut form = if editing {

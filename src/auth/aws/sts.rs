@@ -166,7 +166,182 @@ fn build_region_provider(profile_region: Option<String>) -> RegionProviderChain 
         .or_else(Region::new("us-east-1"))
 }
 
-/// STS client for `AssumeRoleWithSAML`, built from the resolved region only.
+/// Endpoint choice for `AssumeRoleWithSAML`, read only from the awzars
+/// profile (`sts_endpoint`, `sts_use_fips`, `sts_use_dual_stack`). The
+/// default is the SDK's regional endpoint. Built only by
+/// [`SamlEndpointSettings::new`], which checks the stored values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SamlEndpointSettings {
+    /// `https://<host>` of an AWS STS endpoint for the profile's region.
+    endpoint: Option<String>,
+    use_fips: bool,
+    use_dual_stack: bool,
+}
+
+impl SamlEndpointSettings {
+    /// Check the profile's STS settings. `sts_endpoint` needs the profile's
+    /// own `region` and must name an AWS STS host for that region over
+    /// HTTPS. It cannot be combined with the FIPS or dual-stack switches,
+    /// which the SDK's endpoint rules also reject for a custom endpoint.
+    pub fn new(
+        region: Option<&str>,
+        endpoint: Option<&str>,
+        use_fips: Option<bool>,
+        use_dual_stack: Option<bool>,
+    ) -> std::result::Result<Self, String> {
+        let use_fips = use_fips.unwrap_or(false);
+        let use_dual_stack = use_dual_stack.unwrap_or(false);
+        let Some(endpoint) = endpoint else {
+            return Ok(Self {
+                endpoint: None,
+                use_fips,
+                use_dual_stack,
+            });
+        };
+        if use_fips || use_dual_stack {
+            return Err("sts_endpoint cannot be combined with sts_use_fips or \
+                 sts_use_dual_stack; put the FIPS or dual-stack host in sts_endpoint instead"
+                .to_string());
+        }
+        let region = region
+            .map(str::trim)
+            .filter(|region| !region.is_empty())
+            .ok_or_else(|| "sts_endpoint requires the profile's region to be set".to_string())?;
+        Ok(Self {
+            endpoint: Some(check_sts_endpoint(endpoint, region)?),
+            use_fips: false,
+            use_dual_stack: false,
+        })
+    }
+}
+
+/// DNS suffixes of a partition, as the aws-sdk-sts endpoint rules give them.
+struct Partition {
+    dns_suffix: &'static str,
+    dual_stack_dns_suffix: &'static str,
+    /// Suffix of interface VPC endpoint names, where AWS documents one.
+    vpce_dns_suffix: Option<&'static str>,
+}
+
+const AWS: Partition = Partition {
+    dns_suffix: "amazonaws.com",
+    dual_stack_dns_suffix: "api.aws",
+    vpce_dns_suffix: Some("vpce.amazonaws.com"),
+};
+
+const AWS_CN: Partition = Partition {
+    dns_suffix: "amazonaws.com.cn",
+    dual_stack_dns_suffix: "api.amazonwebservices.com.cn",
+    vpce_dns_suffix: None,
+};
+
+/// Partition of a region named like `<area>-<name>-<number>`, following the
+/// `regionRegex` of the `aws` and `aws-cn` partitions. Other partitions are
+/// not accepted.
+fn partition_for(region: &str) -> Option<&'static Partition> {
+    let parts: Vec<&str> = region.split('-').collect();
+    let [area, name, number] = parts[..] else {
+        return None;
+    };
+    let name_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let number_ok = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    if !name_ok || !number_ok {
+        return None;
+    }
+    match area {
+        "us" | "eu" | "ap" | "sa" | "ca" | "me" | "af" | "il" | "mx" => Some(&AWS),
+        "cn" => Some(&AWS_CN),
+        _ => None,
+    }
+}
+
+/// Check a stored `sts_endpoint` and return it as `https://<host>`.
+fn check_sts_endpoint(raw: &str, region: &str) -> std::result::Result<String, String> {
+    let partition = partition_for(region).ok_or_else(|| {
+        format!(
+            "sts_endpoint needs a region in the aws or aws-cn partition, not {:?}",
+            region
+        )
+    })?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("sts_endpoint must be a URL without spaces or control characters".to_string());
+    }
+    let url = url::Url::parse(raw).map_err(|e| format!("sts_endpoint is not a valid URL: {e}"))?;
+    if url.scheme() != "https" {
+        return Err("sts_endpoint must start with https://".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("sts_endpoint must not contain a user name or password".to_string());
+    }
+    // `url` drops the default port, so `:443` is accepted.
+    if url.port().is_some() {
+        return Err("sts_endpoint must not name a port other than 443".to_string());
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err("sts_endpoint must not have a path, query or fragment".to_string());
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return Err("sts_endpoint must name a host, not an IP address".to_string());
+    };
+    if !is_sts_host(host, region, partition) {
+        return Err(format!(
+            "sts_endpoint host {host} is not an AWS STS endpoint for region {region}"
+        ));
+    }
+    Ok(format!("https://{host}"))
+}
+
+/// Whether `host` is an STS endpoint for `region`: the regional, FIPS and
+/// dual-stack names the SDK's endpoint rules build, or an interface VPC
+/// endpoint name for the `sts` or `sts-fips` service.
+fn is_sts_host(host: &str, region: &str, partition: &Partition) -> bool {
+    ["sts", "sts-fips"].into_iter().any(|service| {
+        let public = [partition.dns_suffix, partition.dual_stack_dns_suffix]
+            .into_iter()
+            .any(|suffix| host == format!("{service}.{region}.{suffix}"));
+        let private = partition.vpce_dns_suffix.is_some_and(|suffix| {
+            host.strip_suffix(&format!(".{service}.{region}.{suffix}"))
+                .is_some_and(|label| is_vpce_label(label, region))
+        });
+        public || private
+    })
+}
+
+/// First label of an interface VPC endpoint name: `vpce-<id>-<suffix>` for
+/// the regional name, `vpce-<id>-<suffix>-<zone>` for a zonal one. `<id>` is
+/// 17 hex digits, `<suffix>` 8 lowercase letters or digits, and `<zone>` the
+/// region followed by one letter.
+fn is_vpce_label(label: &str, region: &str) -> bool {
+    let Some((id, rest)) = label
+        .strip_prefix("vpce-")
+        .and_then(|rest| rest.split_once('-'))
+    else {
+        return false;
+    };
+    let (suffix, zone) = match rest.split_once('-') {
+        Some((suffix, zone)) => (suffix, Some(zone)),
+        None => (rest, None),
+    };
+    let id_ok = id.len() == 17
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let suffix_ok = suffix.len() == 8
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let zone_ok = zone.is_none_or(|zone| {
+        zone.strip_prefix(region)
+            .is_some_and(|letter| letter.len() == 1 && letter.as_bytes()[0].is_ascii_lowercase())
+    });
+    id_ok && suffix_ok && zone_ok
+}
+
+/// STS client for `AssumeRoleWithSAML`, built from the resolved region and
+/// the profile's endpoint settings only.
 ///
 /// Region honours the awzars profile first, then the AWS default chain, then
 /// a us-east-1 fallback (see `build_region_provider`). Nothing else is loaded
@@ -174,16 +349,23 @@ fn build_region_provider(profile_region: Option<String>) -> RegionProviderChain 
 /// (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_STS`, `endpoint_url`, `[services]`)
 /// would send the SAML assertion to that host. The call is unsigned, so the
 /// client needs no credentials.
-async fn saml_sts_client(profile_region: Option<String>) -> aws_sdk_sts::Client {
+async fn saml_sts_client(
+    profile_region: Option<String>,
+    settings: &SamlEndpointSettings,
+) -> aws_sdk_sts::Client {
     let region = build_region_provider(profile_region)
         .region()
         .await
         .unwrap_or_else(|| Region::new("us-east-1"));
-    let config = aws_sdk_sts::Config::builder()
+    let mut config = aws_sdk_sts::Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(region)
-        .build();
-    aws_sdk_sts::Client::from_conf(config)
+        .use_fips(settings.use_fips)
+        .use_dual_stack(settings.use_dual_stack);
+    if let Some(endpoint) = &settings.endpoint {
+        config = config.endpoint_url(endpoint);
+    }
+    aws_sdk_sts::Client::from_conf(config.build())
 }
 
 /// Exchange a SAML assertion for AWS credentials
@@ -193,9 +375,10 @@ pub async fn exchange_saml_for_credentials(
     principal_arn: &str,
     session_duration: i32,
     profile_region: Option<String>,
+    endpoint_settings: &SamlEndpointSettings,
     session_policy: Option<&SessionPolicy>,
 ) -> Result<CredentialProcessOutput> {
-    let sts_client = saml_sts_client(profile_region).await;
+    let sts_client = saml_sts_client(profile_region, endpoint_settings).await;
 
     exchange_with_client(
         &sts_client,
@@ -384,19 +567,46 @@ mod tests {
         }
     }
 
-    /// Endpoint overrides in the environment or the shared config file do not
-    /// redirect the SAML exchange (#192). Runs in child processes so setting
-    /// the variables cannot race with other tests. The child reads its case
-    /// from `CASE`; no request leaves the process.
+    /// URI of the `AssumeRoleWithSAML` request the SAML client would send for
+    /// `region` and `settings`, stopped before it leaves the process.
+    async fn saml_request_uri(
+        region: &str,
+        settings: &super::SamlEndpointSettings,
+    ) -> Option<String> {
+        let uri = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let client = super::saml_sts_client(Some(region.into()), settings).await;
+        let result = client
+            .assume_role_with_saml()
+            .role_arn("arn:aws:iam::123456789012:role/Test")
+            .principal_arn("arn:aws:iam::123456789012:saml-provider/Test")
+            .saml_assertion("test-saml-assertion")
+            .customize()
+            .interceptor(StopBeforeSending(uri.clone()))
+            .send()
+            .await;
+        assert!(result.is_err());
+        let uri = uri.lock().unwrap().clone();
+        uri
+    }
+
+    const VPC_ENDPOINT: &str = "vpce-099deb00b40f00e22-lj2wisx3.sts.eu-west-1.vpce.amazonaws.com";
+
+    /// Endpoint overrides and FIPS or dual-stack switches in the environment
+    /// or the shared config file do not redirect the SAML exchange (#192),
+    /// with or without a profile `sts_endpoint` (#216). Runs in child
+    /// processes so setting the variables cannot race with other tests. The
+    /// child reads its case from `CASE`; no request leaves the process.
     #[tokio::test]
     async fn saml_exchange_ignores_configured_endpoint_overrides() {
         const CASE: &str = "AWZARS_SAML_ENDPOINT_TEST";
         const OVERRIDE: &str = "http://127.0.0.1:9";
-        const VARIABLES: [&str; 4] = [
+        const VARIABLES: [&str; 6] = [
             "AWS_ENDPOINT_URL",
             "AWS_ENDPOINT_URL_STS",
             "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
             "AWS_PROFILE",
+            "AWS_USE_FIPS_ENDPOINT",
+            "AWS_USE_DUALSTACK_ENDPOINT",
         ];
         if std::env::var_os(CASE).is_none() {
             let directory = tempfile::tempdir().unwrap();
@@ -406,7 +616,8 @@ mod tests {
             std::fs::write(
                 &config_file,
                 format!(
-                    "[default]\nendpoint_url = {OVERRIDE}\nservices = redirect\n\n\
+                    "[default]\nendpoint_url = {OVERRIDE}\nservices = redirect\n\
+                     use_fips_endpoint = true\nuse_dualstack_endpoint = true\n\n\
                      [services redirect]\nsts =\n  endpoint_url = {OVERRIDE}\n"
                 ),
             )
@@ -431,7 +642,9 @@ mod tests {
                 if let Some(endpoint) = endpoint {
                     command
                         .env("AWS_ENDPOINT_URL", endpoint)
-                        .env("AWS_ENDPOINT_URL_STS", endpoint);
+                        .env("AWS_ENDPOINT_URL_STS", endpoint)
+                        .env("AWS_USE_FIPS_ENDPOINT", "true")
+                        .env("AWS_USE_DUALSTACK_ENDPOINT", "true");
                 }
                 let output = command.output().unwrap();
                 assert!(
@@ -443,22 +656,302 @@ mod tests {
             }
             return;
         }
-        let uri = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let client = super::saml_sts_client(Some("eu-west-1".into())).await;
-        let result = client
-            .assume_role_with_saml()
-            .role_arn("arn:aws:iam::123456789012:role/Test")
-            .principal_arn("arn:aws:iam::123456789012:saml-provider/Test")
-            .saml_assertion("test-saml-assertion")
-            .customize()
-            .interceptor(StopBeforeSending(uri.clone()))
-            .send()
-            .await;
-        assert!(result.is_err());
         assert_eq!(
-            uri.lock().unwrap().as_deref(),
+            saml_request_uri("eu-west-1", &Default::default())
+                .await
+                .as_deref(),
             Some("https://sts.eu-west-1.amazonaws.com/")
         );
+        let settings = super::SamlEndpointSettings::new(
+            Some("eu-west-1"),
+            Some(&format!("https://{VPC_ENDPOINT}")),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            saml_request_uri("eu-west-1", &settings).await,
+            Some(format!("https://{VPC_ENDPOINT}/"))
+        );
+    }
+
+    /// A profile `sts_endpoint` is where the SAML exchange is sent (#216).
+    #[tokio::test]
+    async fn saml_exchange_uses_the_profile_endpoint() {
+        for endpoint in [
+            format!("https://{VPC_ENDPOINT}"),
+            format!("https://{VPC_ENDPOINT}/"),
+            format!("https://{VPC_ENDPOINT}:443"),
+        ] {
+            let settings =
+                super::SamlEndpointSettings::new(Some("eu-west-1"), Some(&endpoint), None, None)
+                    .unwrap();
+            assert_eq!(
+                saml_request_uri("eu-west-1", &settings).await,
+                Some(format!("https://{VPC_ENDPOINT}/")),
+                "{endpoint}"
+            );
+        }
+    }
+
+    /// The profile's FIPS and dual-stack switches let the SDK pick the
+    /// endpoint (#216).
+    #[tokio::test]
+    async fn saml_exchange_honours_profile_fips_and_dual_stack() {
+        for (fips, dual_stack, expected) in [
+            (None, None, "https://sts.us-east-1.amazonaws.com/"),
+            (
+                Some(false),
+                Some(false),
+                "https://sts.us-east-1.amazonaws.com/",
+            ),
+            (
+                Some(true),
+                None,
+                "https://sts-fips.us-east-1.amazonaws.com/",
+            ),
+            (None, Some(true), "https://sts.us-east-1.api.aws/"),
+            (
+                Some(true),
+                Some(true),
+                "https://sts-fips.us-east-1.api.aws/",
+            ),
+        ] {
+            let settings =
+                super::SamlEndpointSettings::new(Some("us-east-1"), None, fips, dual_stack)
+                    .unwrap();
+            assert_eq!(
+                saml_request_uri("us-east-1", &settings).await.as_deref(),
+                Some(expected),
+                "fips={fips:?} dual_stack={dual_stack:?}"
+            );
+        }
+    }
+
+    mod endpoint_settings {
+        use super::super::SamlEndpointSettings;
+
+        fn check(region: Option<&str>, endpoint: &str) -> Result<SamlEndpointSettings, String> {
+            SamlEndpointSettings::new(region, Some(endpoint), None, None)
+        }
+
+        #[test]
+        fn accepts_sts_hosts_for_the_region() {
+            for (region, host) in [
+                ("us-east-1", "sts.us-east-1.amazonaws.com"),
+                ("us-east-1", "sts-fips.us-east-1.amazonaws.com"),
+                ("us-east-1", "sts.us-east-1.api.aws"),
+                ("us-east-1", "sts-fips.us-east-1.api.aws"),
+                ("eu-west-1", "sts.eu-west-1.amazonaws.com"),
+                (
+                    "us-east-2",
+                    "vpce-099deb00b40f00e22-lj2wisx3.sts.us-east-2.vpce.amazonaws.com",
+                ),
+                (
+                    "us-east-2",
+                    "vpce-099deb00b40f00e22-lj2wisx3-us-east-2c.sts.us-east-2.vpce.amazonaws.com",
+                ),
+                (
+                    "us-east-2",
+                    "vpce-099deb00b40f00e22-lj2wisx3.sts-fips.us-east-2.vpce.amazonaws.com",
+                ),
+                ("cn-north-1", "sts.cn-north-1.amazonaws.com.cn"),
+                ("cn-north-1", "sts-fips.cn-north-1.amazonaws.com.cn"),
+                ("cn-north-1", "sts.cn-north-1.api.amazonwebservices.com.cn"),
+                (
+                    "cn-northwest-1",
+                    "sts-fips.cn-northwest-1.api.amazonwebservices.com.cn",
+                ),
+            ] {
+                let settings = check(Some(region), &format!("https://{host}"))
+                    .unwrap_or_else(|e| panic!("{host}: {e}"));
+                assert_eq!(settings.endpoint, Some(format!("https://{host}")));
+                // Case and a trailing slash are normalized.
+                let upper = format!("HTTPS://{}/", host.to_uppercase());
+                assert_eq!(check(Some(region), &upper).unwrap(), settings, "{upper}");
+            }
+        }
+
+        #[test]
+        fn rejects_other_hosts_and_url_forms() {
+            const NOT_STS: &str = "is not an AWS STS endpoint for region us-east-1";
+            const PARTS: &str = "must not have a path, query or fragment";
+            const USERINFO: &str = "must not contain a user name or password";
+            const CHARACTERS: &str = "without spaces or control characters";
+            for (endpoint, expected) in [
+                ("", CHARACTERS),
+                (" https://sts.us-east-1.amazonaws.com", CHARACTERS),
+                ("https://sts.us-east-1.amazonaws.com\n", CHARACTERS),
+                ("sts.us-east-1.amazonaws.com", "is not a valid URL"),
+                ("http://sts.us-east-1.amazonaws.com", "must start with https://"),
+                ("file:///etc/passwd", "must start with https://"),
+                ("https://sts.us-east-1.amazonaws.com:8443", "port other than 443"),
+                ("https://sts.us-east-1.amazonaws.com:80", "port other than 443"),
+                ("https://user!@sts.us-east-1.amazonaws.com", USERINFO),
+                (
+                    concat!("https://user", ":", "pass!@sts.us-east-1.amazonaws.com"),
+                    USERINFO,
+                ),
+                ("https://sts.us-east-1.amazonaws.com@evil.example", USERINFO),
+                ("https://sts.us-east-1.amazonaws.com/path", PARTS),
+                ("https://sts.us-east-1.amazonaws.com?x=1", PARTS),
+                ("https://sts.us-east-1.amazonaws.com?", PARTS),
+                ("https://sts.us-east-1.amazonaws.com#top", PARTS),
+                ("https://evil.example/sts.us-east-1.amazonaws.com", PARTS),
+                ("https://evil.example?sts.us-east-1.amazonaws.com", PARTS),
+                ("https://127.0.0.1", "not an IP address"),
+                ("https://[::1]", "not an IP address"),
+                ("https://sts.us-east-1.amazonaws.com.", NOT_STS),
+                ("https://sts.us-east-1.amazonaws.com.evil.example", NOT_STS),
+                ("https://evilsts.us-east-1.amazonaws.com", NOT_STS),
+                ("https://x.sts.us-east-1.amazonaws.com", NOT_STS),
+                ("https://sts.amazonaws.com", NOT_STS),
+                ("https://sts.us-west-2.amazonaws.com", NOT_STS),
+                ("https://sts.us-east-1.amazonaws.com.cn", NOT_STS),
+                ("https://sts.us-east-1.api.amazonwebservices.com.cn", NOT_STS),
+                ("https://iam.us-east-1.amazonaws.com", NOT_STS),
+                ("https://sts.us-east-1.vpce.amazonaws.com", NOT_STS),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wisx3.sts.us-west-2.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wisx3-us-west-2a.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wisx3-us-east-1.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wisx3-us-east-1ab.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e2-lj2wisx3.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e2g-lj2wisx3.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wisx.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wis_3.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpc-099deb00b40f00e22-lj2wisx3.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://evil.vpce-099deb00b40f00e22-lj2wisx3.sts.us-east-1.vpce.amazonaws.com",
+                    NOT_STS,
+                ),
+                (
+                    "https://vpce-099deb00b40f00e22-lj2wisx3.sts.us-east-1.vpce.amazonaws.com.evil.example",
+                    NOT_STS,
+                ),
+            ] {
+                let error = check(Some("us-east-1"), endpoint)
+                    .expect_err(&format!("accepted {endpoint:?}"));
+                assert!(error.contains(expected), "{endpoint:?}: {error}");
+            }
+        }
+
+        #[test]
+        fn rejects_hosts_of_another_partition() {
+            for (region, host) in [
+                ("cn-north-1", "sts.cn-north-1.amazonaws.com"),
+                ("cn-north-1", "sts.cn-north-1.api.aws"),
+                (
+                    "cn-north-1",
+                    "vpce-099deb00b40f00e22-lj2wisx3.sts.cn-north-1.vpce.amazonaws.com",
+                ),
+            ] {
+                let error = check(Some(region), &format!("https://{host}")).unwrap_err();
+                assert!(
+                    error.contains("is not an AWS STS endpoint for region cn-north-1"),
+                    "{host}: {error}"
+                );
+            }
+        }
+
+        /// Each region is rejected for its name alone: the host is the one
+        /// the SDK would build for it.
+        #[test]
+        fn rejects_unsupported_or_malformed_regions() {
+            for (region, host) in [
+                ("us-gov-west-1", "sts.us-gov-west-1.amazonaws.com"),
+                ("us-iso-east-1", "sts.us-iso-east-1.c2s.ic.gov"),
+                ("eusc-de-east-1", "sts.eusc-de-east-1.amazonaws.eu"),
+                ("aws-global", "sts.amazonaws.com"),
+                ("US-EAST-1", "sts.us-east-1.amazonaws.com"),
+                ("xx-east-1", "sts.xx-east-1.amazonaws.com"),
+                // Only the name is malformed.
+                ("us--1", "sts.us--1.amazonaws.com"),
+                ("us-ea_st-1", "sts.us-ea_st-1.amazonaws.com"),
+                ("us-East-1", "sts.us-East-1.amazonaws.com"),
+                // Only the number is malformed.
+                ("us-east-x", "sts.us-east-x.amazonaws.com"),
+                ("us-east-1a", "sts.us-east-1a.amazonaws.com"),
+                ("us-east-", "sts.us-east-.amazonaws.com"),
+            ] {
+                let error = check(Some(region), &format!("https://{host}"))
+                    .expect_err(&format!("accepted {region} {host}"));
+                assert!(
+                    error.contains("sts_endpoint needs a region in the aws or aws-cn partition"),
+                    "{region} {host}: {error}"
+                );
+            }
+        }
+
+        #[test]
+        fn endpoint_requires_the_profile_region() {
+            for region in [None, Some(""), Some("  ")] {
+                let error = check(region, "https://sts.us-east-1.amazonaws.com").unwrap_err();
+                assert!(error.contains("region"), "{error}");
+            }
+            // Surrounding whitespace in a hand-edited region is trimmed.
+            assert!(check(Some(" us-east-1 "), "https://sts.us-east-1.amazonaws.com").is_ok());
+        }
+
+        #[test]
+        fn endpoint_cannot_be_combined_with_fips_or_dual_stack() {
+            let endpoint = Some("https://sts.us-east-1.amazonaws.com");
+            for (fips, dual_stack) in [
+                (Some(true), None),
+                (None, Some(true)),
+                (Some(true), Some(true)),
+            ] {
+                let error =
+                    SamlEndpointSettings::new(Some("us-east-1"), endpoint, fips, dual_stack)
+                        .unwrap_err();
+                assert!(error.contains("sts_use_fips"), "{error}");
+                assert!(error.contains("sts_use_dual_stack"), "{error}");
+            }
+            assert!(SamlEndpointSettings::new(
+                Some("us-east-1"),
+                endpoint,
+                Some(false),
+                Some(false)
+            )
+            .is_ok());
+        }
+
+        #[test]
+        fn switches_need_no_region_or_endpoint() {
+            let settings = SamlEndpointSettings::new(None, None, Some(true), Some(true)).unwrap();
+            assert!(settings.use_fips && settings.use_dual_stack);
+            assert!(settings.endpoint.is_none());
+            assert_eq!(
+                SamlEndpointSettings::new(None, None, None, None).unwrap(),
+                SamlEndpointSettings::default()
+            );
+        }
     }
 
     mod debug_log {

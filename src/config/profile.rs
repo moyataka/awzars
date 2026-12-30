@@ -87,6 +87,19 @@ pub struct Profile {
     /// Explicit targets and capabilities available to the approved read-only command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<super::ReadOnlyAccess>,
+
+    /// HTTPS URL of the AWS STS endpoint for the SAML exchange, such as an
+    /// interface VPC endpoint name. Needs `region`. Checked before sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sts_endpoint: Option<String>,
+
+    /// Use the FIPS STS endpoint for the SAML exchange.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sts_use_fips: Option<bool>,
+
+    /// Use the dual-stack (IPv4 and IPv6) STS endpoint for the SAML exchange.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sts_use_dual_stack: Option<bool>,
 }
 
 impl Profile {
@@ -108,6 +121,9 @@ impl Profile {
             allow_ai: false,
             mcp_readonly_accessible: false,
             read_only: None,
+            sts_endpoint: None,
+            sts_use_fips: None,
+            sts_use_dual_stack: None,
         }
     }
 
@@ -142,6 +158,26 @@ impl Profile {
                     p = profile_name,
                 ))
             })
+    }
+
+    /// Check the stored STS endpoint settings before a browser sign-in, so a
+    /// hand-edited `sts_endpoint` that is not an AWS STS endpoint for the
+    /// profile's region never receives the SAML assertion.
+    pub fn saml_endpoint_settings(
+        &self,
+        profile_name: &str,
+    ) -> Result<crate::auth::aws::sts::SamlEndpointSettings> {
+        crate::auth::aws::sts::SamlEndpointSettings::new(
+            self.region.as_deref(),
+            self.sts_endpoint.as_deref(),
+            self.sts_use_fips,
+            self.sts_use_dual_stack,
+        )
+        .map_err(|e| {
+            AwzarsError::Config(format!(
+                "profile '{profile_name}': {e}. Fix it in config.toml."
+            ))
+        })
     }
 }
 
@@ -338,6 +374,46 @@ mod tests {
                 .unwrap()
                 .mcp_readonly_accessible
         );
+    }
+
+    #[test]
+    fn sts_settings_are_omitted_unless_set_and_round_trip() {
+        let document = "[azure]\ntenant_id = 'tenant'\napp_id_uri = 'urn:amazon:webservices'\n";
+        let mut profile: Profile = toml::from_str(document).unwrap();
+        let saved = toml::to_string(&profile).unwrap();
+        assert!(!saved.contains("sts_"), "{saved}");
+
+        profile.sts_endpoint = Some("https://sts.eu-west-1.amazonaws.com".into());
+        profile.sts_use_fips = Some(false);
+        profile.sts_use_dual_stack = Some(true);
+        let saved = toml::to_string(&profile).unwrap();
+        let loaded: Profile = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.sts_endpoint, profile.sts_endpoint);
+        assert_eq!(loaded.sts_use_fips, Some(false));
+        assert_eq!(loaded.sts_use_dual_stack, Some(true));
+        assert!(loaded.extra.is_empty(), "{:?}", loaded.extra);
+    }
+
+    #[test]
+    fn invalid_sts_settings_are_a_config_error_naming_the_profile() {
+        let mut profile = profile_with_app_id_uri("https://signin.aws.amazon.com/saml");
+        assert!(profile.saml_endpoint_settings("work").is_ok());
+        profile.region = Some("eu-west-1".into());
+        profile.sts_endpoint = Some("https://sts.eu-west-1.amazonaws.com.evil.example".into());
+        let error = profile.saml_endpoint_settings("work").unwrap_err();
+        let AwzarsError::Config(message) = &error else {
+            panic!("expected a config error, got {error:?}");
+        };
+        assert!(message.contains("profile 'work'"), "{message}");
+        assert!(message.contains("sts_endpoint"), "{message}");
+
+        profile.sts_endpoint = Some("https://sts.eu-west-1.amazonaws.com".into());
+        assert!(profile.saml_endpoint_settings("work").is_ok());
+        profile.region = None;
+        assert!(matches!(
+            profile.saml_endpoint_settings("work"),
+            Err(AwzarsError::Config(_))
+        ));
     }
 
     fn profile_with_app_id_uri(app_id_uri: &str) -> Profile {

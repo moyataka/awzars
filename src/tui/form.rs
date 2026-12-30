@@ -439,6 +439,10 @@ impl ProfileForm {
             allow_ai: !self.password_locked && self.toggles[TOGGLE_ALLOW_AI].unwrap_or(false),
             read_only: None,
             mcp_readonly_accessible: false,
+            // Not shown in the form; the save handler keeps the stored values.
+            sts_endpoint: None,
+            sts_use_fips: None,
+            sts_use_dual_stack: None,
             extra: Default::default(),
         };
 
