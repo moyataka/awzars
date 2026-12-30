@@ -347,11 +347,28 @@ that still has its secret can get sessions again.
 To end a profile's grants so that no edit can bring them back, remove its
 enrollment key. `awzars delete-profile` does this, but it also deletes the
 profile, its saved credentials and browser session, and every MCP grant. To
-keep the profile, delete the OS keychain item with service `awzars` and account
-`<profile>:mcp_binding_key` instead. Every grant signed with the old key is then
-refused, including a restored copy, and the next `enroll-mcp` creates a new
-key. Revoke and enroll again each client you still want. There is no way to do
-this for one client only.
+keep the profile, delete just its enrollment key. This invalidates **all
+clients on that profile**, including restored grants. It does not cancel
+sessions already issued. Run the command for your OS as the user who enrolled
+the clients. Replace `work` with the exact awzars profile name.
+
+On macOS, delete the generic password by service and account.
+
+```sh
+security delete-generic-password -s awzars -a 'work:mcp_binding_key'
+```
+
+On Linux, [unlock the keyring](headless-keyring.md) first. The Secret Service
+backend uses the attributes `service`, `username` and `target`. The
+`secret-tool` command (from `libsecret-tools` on Debian and Ubuntu) clears
+all matching unlocked items.
+
+```sh
+secret-tool clear service awzars username 'work:mcp_binding_key' target default
+```
+
+Check that deletion succeeded before relying on it. Revoke and enroll again
+each client you still want. The next `enroll-mcp` creates a new key.
 
 ### Limits of the MCP model
 

@@ -16,6 +16,7 @@ the OS keyring instead of `~/.aws/credentials`.
   [migrating from aws-azure-login](#migrating-from-aws-azure-login)
 - Guides: [AWS CLI integration](docs/credential-process.md),
   [configuration reference](docs/configuration.md),
+  [server setup over SSH](docs/server-setup.md),
   [remote Chrome](docs/remote-chrome.md),
   [restricted sessions](docs/restricted-sessions.md),
   [headless keyring unlock](docs/headless-keyring.md),
